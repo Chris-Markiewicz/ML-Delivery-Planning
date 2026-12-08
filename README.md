@@ -45,7 +45,7 @@ Pass `--full` to `train` to fit across all 6,112 training routes (all 5 U.S. met
 
 ## Benchmark Snapshot (`almrrc2021`, Station `DBO2`, Chronological 207 / 44 / 45 Split)
 
-Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactive map in [`artifacts/route_demo.html`](artifacts/route_demo.html).
+Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactive map in [`artifacts/route_demo.html`](artifacts/route_demo.html) (**[Live Demo](https://chris-markiewicz.github.io/ML-Delivery-Planning/)**).
 
 | Method | Mean ALMRRC Score (lower=better) | Mean Travel (min) | On-Time Window % | Median Solve (ms) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -64,7 +64,7 @@ Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactiv
 ## Outputs
 
 - **`artifacts/benchmark.md`**: Held-out chronological test comparison across *Raw OR-Tools*, *Zone-Markov OR-Tools*, and *ML-Guided OR-Tools*, plus mid-day disruption recovery across *Keep Plan*, *Naive Reroute (`beta=0`)*, and *Low-Churn ML Reroute (`beta=0.35`)*.
-- **`artifacts/route_demo.html`**: Standalone interactive Folium map (open in any browser or host on GitHub Pages) with toggleable layers for *Actual Driver*, *Raw OR-Tools*, *ML-Guided*, and *Disrupted Low-Churn Reroute*, complete with per-stop P50/P90 ETA and late-risk popups.
+- **`artifacts/route_demo.html`** / **`docs/index.html`**: Standalone interactive Folium map ([live on GitHub Pages](https://chris-markiewicz.github.io/ML-Delivery-Planning/)) with toggleable layers for *Actual Driver*, *Raw OR-Tools*, *ML-Guided*, and *Disrupted Low-Churn Reroute*, complete with per-stop P50/P90 ETA and late-risk popups.
 
 ## Adopting This for Store Deliveries (e.g. Tovvar / TMS)
 

@@ -207,3 +207,146 @@ def render_route_map(
     fmap.get_root().html.add_child(folium.Element(legend_html))
     fmap.save(str(out_path))
     return out_path
+
+
+def write_fleet_benchmark_markdown(
+    out_path: Path,
+    scope: str,
+    n_pairs: int,
+    rows: list[dict],
+    pair_highlights: list[dict],
+) -> Path:
+    """Write 2-truck fleet VRPTW handoff benchmark results to Markdown."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        "# Multi-Truck Fleet Handoff Benchmark (v2)",
+        "",
+        f"- **Scope:** `{scope}`",
+        f"- **Same-Day Route Pairs Evaluated:** {n_pairs}",
+        "",
+        "## Strategy Comparison (+60 min Delay on Truck A)",
+        "",
+        "| Strategy | Mean Late Stops / Pair | Mean Late (min) | Stops Handed Off | Mean Travel (min) | Edge Churn % | Median Solve (ms) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in rows:
+        lines.append(
+            f"| {row['strategy']} | {row['late_stops']:.2f} | {row['late_min']:.1f} | "
+            f"{row['handoffs']:.2f} | {row['travel_min']:.1f} | {row['churn_pct']:.1f}% | {row['median_ms']:.1f} |"
+        )
+
+    if pair_highlights:
+        lines.extend(
+            [
+                "",
+                "## Top Rebalanced Pairs",
+                "",
+                "| Station | Date | Pair Distance (km) | Handed-Off Stops | Keep Late (min) | Single-Truck Late (min) | 2-Truck Handoff Late (min) |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for ph in pair_highlights[:8]:
+            lines.append(
+                f"| `{ph['station']}` | {ph['date']} | {ph['dist_km']:.2f} | {ph['handoffs']} | "
+                f"{ph['keep_late_min']:.1f} | {ph['single_late_min']:.1f} | {ph['fleet_late_min']:.1f} |"
+            )
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def render_fleet_map(out_path: Path, pair_result: dict) -> Path:
+    """Render standalone Folium HTML map showing Truck A/B routes before/after stop handoff."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ra = pair_result["route_a"]
+    rb = pair_result["route_b"]
+    ra_after = pair_result["route_a_after"]
+    rb_after = pair_result["route_b_after"]
+    keep = pair_result["keep_plan"]
+    single = pair_result["single_truck_reroute"]
+    hf = pair_result["fleet_handoff"]
+
+    all_stops = [*ra.stops.values(), *rb.stops.values()]
+    center = [
+        sum(s.lat for s in all_stops) / len(all_stops),
+        sum(s.lng for s in all_stops) / len(all_stops),
+    ]
+    fmap = folium.Map(location=center, zoom_start=13, tiles="OpenStreetMap")
+
+    layer_defs = [
+        ("Truck A (Original)", keep["seq_a"], ra.stops, "#9ca3af", 2, "6, 6", False),
+        ("Truck B (Original)", keep["seq_b"], rb.stops, "#60a5fa", 2, "6, 6", False),
+        ("Truck A (After Handoff)", hf["seq_a"], ra_after.stops, "#dc2626", 4, None, True),
+        ("Truck B (After Handoff)", hf["seq_b"], rb_after.stops, "#16a34a", 4, None, True),
+    ]
+    for name, seq, stop_map, color, weight, dash, show in layer_defs:
+        grp = folium.FeatureGroup(name=name, show=show)
+        coords = [(stop_map[sid].lat, stop_map[sid].lng) for sid in seq if sid in stop_map]
+        if len(coords) >= 2:
+            folium.PolyLine(
+                locations=coords,
+                color=color,
+                weight=weight,
+                opacity=0.85,
+                dash_array=dash,
+                tooltip=html.escape(name),
+            ).add_to(grp)
+        for idx, sid in enumerate(seq):
+            if sid not in stop_map:
+                continue
+            st = stop_map[sid]
+            folium.CircleMarker(
+                location=(st.lat, st.lng),
+                radius=4 if idx > 0 else 7,
+                color=color,
+                fill=True,
+                fill_color=color,
+                fill_opacity=0.75,
+                tooltip=f"{html.escape(name)} #{idx} {html.escape(sid)}",
+            ).add_to(grp)
+        grp.add_to(fmap)
+
+    handoff_grp = folium.FeatureGroup(name="Handed-Off Stops", show=True)
+    for item in hf["handed_off"]:
+        win_txt = f"{item['window_end_sec'] / 60.0:.1f} min" if item["window_end_sec"] is not None else "None"
+        status_txt = "LATE" if item["late_after"] else "RESCUED"
+        popup_html = (
+            f"<b>Handed Off: {html.escape(item['stop_id'])}</b><br>"
+            f"Zone: {html.escape(item['zone_id'])}<br>"
+            f"Truck A Late ETA: {item['eta_before_min']:.1f} min<br>"
+            f"Truck B New ETA: {item['eta_after_min']:.1f} min<br>"
+            f"Window End: {win_txt} ({status_txt})"
+        )
+        folium.CircleMarker(
+            location=(item["lat"], item["lng"]),
+            radius=8,
+            color="#ea580c",
+            fill=True,
+            fill_color="#f97316",
+            fill_opacity=0.95,
+            popup=folium.Popup(popup_html, max_width=260),
+            tooltip=f"Handoff {html.escape(item['stop_id'])} ({item['eta_before_min']:.0f}->{item['eta_after_min']:.0f}m)",
+        ).add_to(handoff_grp)
+    handoff_grp.add_to(fmap)
+
+    folium.LayerControl(collapsed=False).add_to(fmap)
+
+    legend_html = (
+        "<div style='position:fixed;bottom:20px;left:20px;z-index:9999;background:white;"
+        "padding:10px 14px;border:1px solid #d1d5db;border-radius:6px;font-family:sans-serif;"
+        "font-size:12px;box-shadow:0 2px 6px rgba(0,0,0,0.15);'>"
+        f"<div style='font-weight:bold;margin-bottom:4px;'>2-Truck Fleet Handoff ({html.escape(ra.station_code)} {html.escape(ra.date_str)})</div>"
+        f"<div><b>Keep Plans Late:</b> {keep['late_sec'] / 60.0:.1f} min ({int(keep['late_stops'])} stops)</div>"
+        f"<div><b>Single-Truck Reroute Late:</b> {single['late_sec'] / 60.0:.1f} min ({int(single['late_stops'])} stops)</div>"
+        f"<div><b>2-Truck Handoff Late:</b> {hf['late_sec'] / 60.0:.1f} min ({int(hf['late_stops'])} stops)</div>"
+        f"<div><b>Stops Handed Off (A -> B):</b> {len(hf['handed_off'])}</div>"
+        f"<div><b>Solve Time:</b> {hf['runtime_ms']:.1f} ms</div>"
+        "</div>"
+    )
+    fmap.get_root().html.add_child(folium.Element(legend_html))
+    fmap.save(str(out_path))
+    return out_path

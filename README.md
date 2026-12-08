@@ -20,9 +20,10 @@ src/planner/
 ├── model.py      # Two-stage LightGBM (Stage-1 zone TSP + Stage-2 stop scorer), alpha/gamma validation tuning
 ├── solver.py     # Single-vehicle open-path OR-Tools VRPTW (dummy sink, soft time windows)
 ├── rerouter.py   # Analytical P50/P90 ETA propagation, 3 disruption shocks, low-churn suffix rerouter
+├── fleet.py      # v2: 2-truck fleet VRPTW stop handoff with capacity and time-window constraints
 ├── metrics.py    # Official ALMRRC disparity score (SD * ERP_norm / ERP_e), churn, ETA KPIs
-├── report.py     # GitHub Markdown benchmark generator + standalone Folium HTML route-diff map
-└── cli.py        # CLI: download | train | evaluate | demo
+├── report.py     # GitHub Markdown benchmark generator + standalone Folium HTML maps
+└── cli.py        # CLI: download | train | evaluate | demo | fleet
 ```
 
 ## Quickstart
@@ -39,6 +40,7 @@ python -m venv .venv
 .venv\Scripts\python -m planner.cli train --station DLA3,DSE4,DCH3,DAU1,DBO2
 .venv\Scripts\python -m planner.cli evaluate --workers 8
 .venv\Scripts\python -m planner.cli demo --scenario dwell_delay
+.venv\Scripts\python -m planner.cli fleet
 ```
 
 Pass `--full` to `train` to fit across all 6,112 training routes (all 17 stations).
@@ -75,10 +77,21 @@ Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactiv
 - **Hierarchical zone + stop routing wins in every city:** Flat stop-level ML plateaued because drivers sequence macro zone clusters in serpentine grid order before ordering stops within each zone. Stage-1 Zone-ML TSP (`val_zone_auc = 0.9444`) + Stage-2 progression penalty (`gamma = 600.0`) cuts ALMRRC disparity to **0.0093** (-35.0% vs. Raw OR-Tools, -23.1% vs. Zone-Markov) across all 5 metros for +9.0 min travel.
 - **Gamma Pareto tradeoff (validation):** Raising `gamma` from `0 -> 50 -> 300 -> 600` moves validation ALMRRC from `0.0122 -> 0.0095 -> 0.0087 -> 0.0078` while travel moves from `171.0 -> 180.9 -> 180.9 -> 178.7 min`.
 
+### v2: Multi-Truck Fleet Rebalancing (`fleet.py`)
+
+Pairs nearby same-day routes from the same station, injects a `+60 min` delay on Truck A, and solves a capacity- and time-window-constrained 2-vehicle OR-Tools VRPTW (`artifacts/fleet_benchmark.md`, **[Live Fleet Handoff Map](https://chris-markiewicz.github.io/ML-Delivery-Planning/fleet.html)**) across **80 same-day route pairs**:
+
+| Strategy | Mean Late Stops / Pair | Mean Late (min) | Stops Handed Off | Edge Churn % | Median Solve (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Keep Original Plans | 1.25 | 49.4 | 0.00 | 0.0% | 0.0 |
+| Single-Truck Reroute (v1) | 0.30 | 10.7 | 0.00 | 3.0% | 253.4 |
+| **2-Truck Fleet Handoff (v2)** | **0.06** | **0.7** (-93.5% vs v1) | 0.12 | **1.9%** | 427.4 |
+
 ## Outputs
 
 - **`artifacts/benchmark.md`**: Held-out chronological test comparison across *Raw OR-Tools*, *Zone-Markov OR-Tools*, and *ML-Guided OR-Tools*, plus mid-day disruption recovery across *Keep Plan*, *Naive Reroute (`beta=0`)*, and *Low-Churn ML Reroute (`beta=0.35`)*.
 - **`artifacts/route_demo.html`** / **`docs/index.html`**: Standalone interactive Folium map ([live on GitHub Pages](https://chris-markiewicz.github.io/ML-Delivery-Planning/)) with toggleable layers for *Actual Driver*, *Raw OR-Tools*, *ML-Guided*, and *Disrupted Low-Churn Reroute*, complete with per-stop P50/P90 ETA and late-risk popups.
+- **`artifacts/fleet_benchmark.md`** & **`docs/fleet.html`**: 2-truck VRPTW stop-handoff benchmark and interactive handoff map ([live on GitHub Pages](https://chris-markiewicz.github.io/ML-Delivery-Planning/fleet.html)).
 
 ## Adopting This for Store Deliveries (e.g. Tovvar / TMS)
 

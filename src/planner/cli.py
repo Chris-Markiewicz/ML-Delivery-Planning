@@ -11,9 +11,15 @@ from pathlib import Path
 import numpy as np
 
 from planner.data import download_dataset, load_routes, split_routes_chronologically
+from planner.fleet import pair_nearby_routes, rebalance_two_trucks
 from planner.metrics import almrrc_score, evaluate_eta_kpis, route_travel_time
 from planner.model import EdgePreferenceModel
-from planner.report import render_route_map, write_benchmark_markdown
+from planner.report import (
+    render_fleet_map,
+    render_route_map,
+    write_benchmark_markdown,
+    write_fleet_benchmark_markdown,
+)
 from planner.rerouter import SCENARIOS, benchmark_disruption, compute_etas
 from planner.solver import solve_route
 
@@ -269,6 +275,91 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    model_path = Path(args.model) if args.model else None
+    model = EdgePreferenceModel.load(model_path) if (model_path is not None and model_path.exists()) else None
+    station, full = _resolve_scope(args, model)
+    routes, _ = load_routes(Path(args.data_dir), station=station, full=full)
+    if not routes:
+        raise RuntimeError(f"No valid routes loaded for fleet (station={station!r}, full={full})")
+    _, _, test = split_routes_chronologically(routes)
+    candidates = test if test else routes
+    pairs = pair_nearby_routes(candidates)
+    if not pairs and test:
+        pairs = pair_nearby_routes(routes)
+    if not pairs:
+        raise RuntimeError("No same-day route pairs found within centroid threshold")
+
+    results = []
+    highlights = []
+    for ra, rb, dist_m in pairs:
+        if model is not None:
+            ids_a, ids_b = list(ra.stops.keys()), list(rb.stops.keys())
+            stop_ms = max(10, min(250, args.solver_ms) - 40) if args.solver_ms >= 100 else args.solver_ms
+            seq_a = solve_route(ra, cost_matrix=model.build_cost_matrix(ra, ids_a), stop_ids=ids_a, time_limit_ms=stop_ms).sequence
+            seq_b = solve_route(rb, cost_matrix=model.build_cost_matrix(rb, ids_b), stop_ids=ids_b, time_limit_ms=stop_ms).sequence
+        else:
+            seq_a, seq_b = ra.actual_sequence, rb.actual_sequence
+
+        res = rebalance_two_trucks(
+            ra,
+            rb,
+            seq_a,
+            seq_b,
+            model=model,
+            delay_sec=args.delay_sec,
+            capacity_slack=args.capacity_slack,
+            time_limit_ms=args.solver_ms,
+        )
+        res["dist_km"] = dist_m / 1000.0
+        results.append(res)
+        highlights.append(
+            {
+                "station": ra.station_code,
+                "date": ra.date_str,
+                "dist_km": dist_m / 1000.0,
+                "handoffs": len(res["fleet_handoff"]["handed_off"]),
+                "keep_late_min": res["keep_plan"]["late_sec"] / 60.0,
+                "single_late_min": res["single_truck_reroute"]["late_sec"] / 60.0,
+                "fleet_late_min": res["fleet_handoff"]["late_sec"] / 60.0,
+            }
+        )
+
+    highlights.sort(key=lambda h: (h["keep_late_min"] - h["fleet_late_min"], h["handoffs"]), reverse=True)
+
+    rows = []
+    for key, label in (
+        ("keep_plan", "Keep Original Plans"),
+        ("single_truck_reroute", "Single-Truck Reroute (v1)"),
+        ("fleet_handoff", "2-Truck Fleet Handoff (v2)"),
+    ):
+        rows.append(
+            {
+                "strategy": label,
+                "late_stops": float(np.mean([r[key]["late_stops"] for r in results])),
+                "late_min": float(np.mean([r[key]["late_sec"] / 60.0 for r in results])),
+                "handoffs": float(np.mean([len(r[key]["handed_off"]) for r in results])),
+                "travel_min": float(np.mean([r[key]["travel_min"] for r in results])),
+                "churn_pct": float(np.mean([r[key]["churn_rate"] * 100.0 for r in results])),
+                "median_ms": float(np.median([r[key]["runtime_ms"] for r in results])),
+            }
+        )
+
+    scope_str = "full" if full else f"station={station or routes[0].station_code}"
+    write_fleet_benchmark_markdown(Path(args.out_md), scope_str, len(results), rows, highlights)
+
+    best_pair = max(
+        results,
+        key=lambda r: (
+            r["single_truck_reroute"]["late_sec"] - r["fleet_handoff"]["late_sec"],
+            len(r["fleet_handoff"]["handed_off"]),
+        ),
+    )
+    render_fleet_map(Path(args.out_html), best_pair)
+    print(f"Fleet benchmark written to {args.out_md}; interactive map written to {args.out_html}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="delivery-planner", description="ML + OR delivery route planner")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -306,6 +397,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--solver-ms", type=int, default=250)
     p_dm.add_argument("--out", default="artifacts/route_demo.html")
     p_dm.set_defaults(func=_cmd_demo)
+
+    p_fl = sub.add_parser("fleet", help="Benchmark 2-truck fleet VRPTW stop handoff on nearby same-day routes")
+    p_fl.add_argument("--data-dir", default="data/raw")
+    p_fl.add_argument("--station", default=None)
+    p_fl.add_argument("--full", action="store_true")
+    p_fl.add_argument("--model", default="artifacts/model.pkl")
+    p_fl.add_argument("--delay-sec", type=float, default=3600.0)
+    p_fl.add_argument("--capacity-slack", type=float, default=0.25)
+    p_fl.add_argument("--solver-ms", type=int, default=400)
+    p_fl.add_argument("--out-md", default="artifacts/fleet_benchmark.md")
+    p_fl.add_argument("--out-html", default="artifacts/fleet_demo.html")
+    p_fl.set_defaults(func=_cmd_fleet)
 
     return parser
 

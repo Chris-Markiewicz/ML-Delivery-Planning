@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import Counter, defaultdict
 
 import numpy as np
@@ -145,8 +146,11 @@ def build_training_dataset(
     routes: list[Route],
     zone_markov: ZoneMarkov,
     k_negatives: int = 15,
+    k_far_negatives: int = 15,
+    seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build binary next-stop training matrix with top-K nearest hard negatives per step."""
+    """Build binary next-stop training matrix with top-K hard negatives plus random far negatives."""
+    rng = random.Random(seed)
     rows: list[list[float]] = []
     labels: list[int] = []
 
@@ -159,9 +163,15 @@ def build_training_dataset(
             rows.append(_pair_feature_row(route, u, v_true, float(u_ranks[v_true]), zone_markov))
             labels.append(1)
 
-            neg_candidates = [v for v in ids if v != u and v != v_true]
-            neg_candidates.sort(key=lambda v: route.travel_times[u][v])
-            for v_neg in neg_candidates[:k_negatives]:
+            ordered_neg = [v for v in u_ranks if v != v_true]
+            near_neg = ordered_neg[:k_negatives]
+            far_pool = ordered_neg[k_negatives:]
+            far_neg = (
+                rng.sample(far_pool, k_far_negatives)
+                if len(far_pool) > k_far_negatives
+                else far_pool
+            )
+            for v_neg in (*near_neg, *far_neg):
                 rows.append(_pair_feature_row(route, u, v_neg, float(u_ranks[v_neg]), zone_markov))
                 labels.append(0)
 

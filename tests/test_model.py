@@ -73,3 +73,30 @@ def test_stratified_tuning_sample_covers_multiple_stations(make_synthetic_route)
     stations = {r.station_code for r in sampled}
     assert stations == {"AAA", "ZZZ"}
     assert len(sampled) == 6
+
+
+def test_model_assigns_low_probability_to_far_rank_stops(make_synthetic_route):
+    import dataclasses
+
+    routes = []
+    for i in range(12):
+        r = make_synthetic_route(f"FAR{i}", f"2018-07-{i + 1:02d}", n_stops=25, seed=i)
+        # Swap one transition so a real positive jumps past top-15 nearest neighbors
+        seq = list(r.actual_sequence)
+        seq[2], seq[-1] = seq[-1], seq[2]
+        routes.append(dataclasses.replace(r, actual_sequence=seq))
+
+    model = EdgePreferenceModel(k_negatives=15)
+    model.fit(routes[:9], routes[9:], alpha_grid=(0.0, 0.5), solver_time_limit_ms=30)
+
+    probe_route = routes[-1]
+    ids = list(probe_route.stops.keys())
+    probs = model.predict_edge_probs(probe_route, ids, zone_only=False)
+    # Compare average predicted prob for nearest neighbor (rank 0) vs farthest stop (rank N-2)
+    near_probs, far_probs = [], []
+    for i, u in enumerate(ids):
+        ranked = sorted((j for j in range(len(ids)) if j != i), key=lambda j: probe_route.travel_times[u][ids[j]])
+        near_probs.append(probs[i, ranked[0]])
+        far_probs.append(probs[i, ranked[-1]])
+    assert float(sum(far_probs) / len(far_probs)) < float(sum(near_probs) / len(near_probs))
+    assert float(sum(far_probs) / len(far_probs)) < 0.25

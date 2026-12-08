@@ -45,7 +45,7 @@ class EdgePreferenceModel:
         self,
         train_routes: list[Route],
         val_routes: list[Route],
-        alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0),
+        alpha_grid: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0),
         tune_limit_routes: int = 40,
         solver_time_limit_ms: int = 250,
     ) -> dict[str, float]:

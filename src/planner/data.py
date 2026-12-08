@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import shutil
 import urllib.request
 from collections import Counter, defaultdict
@@ -296,16 +297,36 @@ def _select_default_station(station_counts: Counter[str]) -> str | None:
     return station_counts.most_common(1)[0][0]
 
 
+def _dataset_fingerprint(data_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    fp = []
+    for fname in DATASET_FILES:
+        st = (data_dir / fname).stat()
+        fp.append((fname, int(st.st_size), int(st.st_mtime_ns)))
+    return tuple(fp)
+
+
 def load_routes(
     data_dir: Path,
     station: str | None = None,
     full: bool = False,
 ) -> tuple[list[Route], int]:
-    """Load, validate, and optionally filter almrrc2021 routes with bounded memory."""
+    """Load, validate, and optionally filter almrrc2021 routes with bounded memory and disk cache."""
     data_dir = Path(data_dir)
     for fname in DATASET_FILES:
         if not (data_dir / fname).exists():
             raise FileNotFoundError(f"Missing dataset file: {data_dir / fname}")
+
+    fingerprint = _dataset_fingerprint(data_dir)
+    scope_tag = "full" if full else (f"station_{station}" if station else "default")
+    cache_path = data_dir / f".cache_{scope_tag}.pkl"
+    if cache_path.exists():
+        try:
+            with cache_path.open("rb") as fh:
+                cached = pickle.load(fh)
+            if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint:
+                return cached["routes"], int(cached["skipped"])
+        except Exception:
+            pass
 
     with (data_dir / "route_data.json").open("r", encoding="utf-8") as fh:
         raw_routes = json.load(fh)
@@ -485,6 +506,13 @@ def load_routes(
         log.warning("Skipped %d malformed routes", skipped)
     if invalid_windows:
         log.warning("Ignored %d invalid time windows (end <= start)", invalid_windows)
+    try:
+        tmp_cache = cache_path.with_suffix(".pkl.part")
+        with tmp_cache.open("wb") as fh:
+            pickle.dump({"fingerprint": fingerprint, "routes": routes, "skipped": skipped}, fh)
+        os.replace(tmp_cache, cache_path)
+    except OSError:
+        pass
     return routes, skipped
 
 

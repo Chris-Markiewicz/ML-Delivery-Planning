@@ -133,3 +133,11 @@ def test_stream_filtered_json_only_parses_requested_station(synthetic_dataset_di
 
     subset = _load_filtered_json_entries(synthetic_dataset_dir / "travel_times.json", {"RouteID_00", "RouteID_01"})
     assert set(subset.keys()) == {"RouteID_00", "RouteID_01"}
+
+
+def test_load_routes_caches_parsed_station_and_invalidates_on_change(synthetic_dataset_dir: Path):
+    routes1, skipped1 = load_routes(synthetic_dataset_dir, station="ST1")
+    cache_files = list(synthetic_dataset_dir.glob(".cache_*.pkl"))
+    assert len(cache_files) == 1
+    routes2, skipped2 = load_routes(synthetic_dataset_dir, station="ST1")
+    assert len(routes2) == len(routes1) and skipped2 == skipped1

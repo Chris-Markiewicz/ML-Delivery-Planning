@@ -43,6 +43,24 @@ python -m venv .venv
 
 Pass `--full` to `train` to fit across all 6,112 training routes (all 5 U.S. metro areas).
 
+## Benchmark Snapshot (`almrrc2021`, Station `DBO2`, Chronological 207 / 44 / 45 Split)
+
+Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactive map in [`artifacts/route_demo.html`](artifacts/route_demo.html).
+
+| Method | Mean ALMRRC Score (lower=better) | Mean Travel (min) | On-Time Window % | Median Solve (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| Raw OR-Tools | 0.0205 | 157.1 | 99.8% | 255.9 |
+| Zone-Markov OR-Tools | **0.0171** (-16.6%) | 158.1 | 99.5% | 253.3 |
+| ML-Guided OR-Tools (`val_auc=0.9305`, `top1=36.2%`) | 0.0205 | 158.2 | **99.9%** | 254.7 |
+
+| Mid-Day Disruption | Keep Plan Late (min) | Naive Reroute Churn | Low-Churn ML Reroute Late (min) | Low-Churn Edge Churn | Reroute Median (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `dwell_delay` (+30 min) | 7.2 | 27.5% | **0.0** | **1.9%** (14.5x less) | 253.2 |
+| `zone_slowdown` (1.6x zone) | 0.5 | 25.5% | **0.0** | **0.8%** (31.9x less) | 253.3 |
+| `rush_stop` (+1 urgent stop) | 178.5 | 28.3% | **0.0** | **8.1%** (3.5x less) | 253.7 |
+
+**Key modeling takeaway:** On single-station data, the structured `Zone-Markov` transition prior drives the biggest ALMRRC sequence gain (-16.6% vs. raw shortest-path TSP for only +1.0 min of travel) because Amazon drivers sequence macro zone clusters first. Sampling random far negatives alongside top-15 hard negatives was critical for LightGBM: top-15-only negatives created a rank >= 16 selection bias (`val_top1_acc` 0.7% -> 36.2% after fixing).
+
 ## Outputs
 
 - **`artifacts/benchmark.md`**: Held-out chronological test comparison across *Raw OR-Tools*, *Zone-Markov OR-Tools*, and *ML-Guided OR-Tools*, plus mid-day disruption recovery across *Keep Plan*, *Naive Reroute (`beta=0`)*, and *Low-Churn ML Reroute (`beta=0.35`)*.

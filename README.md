@@ -6,18 +6,18 @@ An applied Machine Learning + Operations Research (ML + OR) delivery planning en
 
 Production Transportation Management Systems (TMS) rarely replace combinatorial solvers with pure end-to-end neural networks because delivery operations carry hard constraints (time windows, stop coverage, driver continuity). Conversely, pure shortest-path solvers ignore tacit driver knowledge—zone clustering, parking friction, high-bulk stop sequencing, and practical traversal patterns.
 
-This project pairs both layers:
-1. **ML Preference Layer (`ZoneMarkov` + `LightGBM`):** Learns driver zone transitions from historical `High`-score routes plus 12 stop-pair features (travel time, haversine distance, neighbor rank, zone/superzone match, Markov log-priors, package count/volume, service duration, and time-window slack).
-2. **Constrained Solver (`Google OR-Tools`):** Converts learned transition probabilities into adjusted edge costs $\text{cost}(u, v) = \text{round}\!\left(t(u, v) \cdot (1 + \alpha (1 - \hat{p}(u, v)))\right)$ with soft time-window upper bounds. Setting $\alpha = 0$ recovers the exact travel-time baseline.
+This project pairs both layers in a **two-stage hierarchical ML + OR formulation**:
+1. **Stage-1 Macro Zone Sequencer (`ZoneMarkov` + `LightGBM` + Zone TSP):** Parses structured Amazon grid coordinates (`<Region>-<Major>.<Minor><Letter>`), extracts 10 zone-pair features (centroid distance, min inter-zone travel time, parsed coordinate deltas, and Markov log-priors from `High`-score routes), and solves an open-path OR-Tools Zone TSP (`val_zone_auc = 0.9578`).
+2. **Stage-2 Constrained Stop Solver (`Google OR-Tools`):** Combines 12-feature stop-level LightGBM edge scoring ($\alpha$) with a soft zone-order progression penalty ($\gamma$) inside OR-Tools VRPTW with soft time-window upper bounds. Setting $\alpha = 0, \gamma = 0$ recovers the exact travel-time baseline.
 3. **Low-Churn Mid-Day Rerouter:** Propagates stop-level P50/P90 ETAs, simulates three mid-day disruptions (`dwell_delay`, `zone_slowdown`, `rush_stop`), freezes the completed prefix, and re-optimizes the remaining suffix with a churn penalty $\beta$ against breaking original planned edges.
 
 ## Architecture
 
 ```text
 src/planner/
-├── data.py       # Atomic HTTPS download from AWS Open Data S3, validation, 70/15/15 chronological split
-├── features.py   # Laplace-smoothed ZoneMarkov priors + 12-feature edge extractor (top-15 hard negatives)
-├── model.py      # LightGBM edge scorer, zone-only ablation, validation alpha tuning
+├── data.py       # Atomic HTTPS download from AWS Open Data S3, stream filter, 70/15/15 chronological split
+├── features.py   # Laplace-smoothed ZoneMarkov priors, 10 zone-pair & 12 stop-pair features
+├── model.py      # Two-stage LightGBM (Stage-1 zone TSP + Stage-2 stop scorer), alpha/gamma validation tuning
 ├── solver.py     # Single-vehicle open-path OR-Tools VRPTW (dummy sink, soft time windows)
 ├── rerouter.py   # Analytical P50/P90 ETA propagation, 3 disruption shocks, low-churn suffix rerouter
 ├── metrics.py    # Official ALMRRC disparity score (SD * ERP_norm / ERP_e), churn, ETA KPIs
@@ -49,17 +49,17 @@ Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactiv
 
 | Method | Mean ALMRRC Score (lower=better) | Mean Travel (min) | On-Time Window % | Median Solve (ms) |
 | :--- | ---: | ---: | ---: | ---: |
-| Raw OR-Tools | 0.0205 | 157.1 | 99.8% | 255.9 |
-| Zone-Markov OR-Tools | **0.0171** (-16.6%) | 158.1 | 99.5% | 253.3 |
-| ML-Guided OR-Tools (`val_auc=0.9305`, `top1=36.2%`) | 0.0205 | 158.2 | **99.9%** | 254.7 |
+| Raw OR-Tools | 0.0205 | 157.3 | 99.8% | 255.9 |
+| Zone-Markov OR-Tools | 0.0170 (-17.1%) | 158.6 | 99.1% | 253.3 |
+| Hierarchical ML-Guided OR-Tools (`zone_auc=0.9578`) | **0.0130** (-36.6%) | 173.3 | 98.8% | 214.9 |
 
 | Mid-Day Disruption | Keep Plan Late (min) | Naive Reroute Churn | Low-Churn ML Reroute Late (min) | Low-Churn Edge Churn | Reroute Median (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `dwell_delay` (+30 min) | 7.2 | 27.5% | **0.0** | **1.9%** (14.5x less) | 253.2 |
-| `zone_slowdown` (1.6x zone) | 0.5 | 25.5% | **0.0** | **0.8%** (31.9x less) | 253.3 |
-| `rush_stop` (+1 urgent stop) | 178.5 | 28.3% | **0.0** | **8.1%** (3.5x less) | 253.7 |
+| `dwell_delay` (+30 min) | 16.1 | 33.8% | **0.2** | **3.3%** (10.2x less) | 253.2 |
+| `zone_slowdown` (1.6x zone) | 6.4 | 33.5% | **0.0** | **2.9%** (11.6x less) | 253.3 |
+| `rush_stop` (+1 urgent stop) | 196.5 | 35.0% | **0.0** | **5.5%** (6.4x less) | 253.3 |
 
-**Key modeling takeaway:** On single-station data, the structured `Zone-Markov` transition prior drives the biggest ALMRRC sequence gain (-16.6% vs. raw shortest-path TSP for only +1.0 min of travel) because Amazon drivers sequence macro zone clusters first. Sampling random far negatives alongside top-15 hard negatives was critical for LightGBM: top-15-only negatives created a rank >= 16 selection bias (`val_top1_acc` 0.7% -> 36.2% after fixing).
+**Key modeling takeaway:** Flat stop-level ML (`0.0205`) plateaued because drivers sequence macro zone clusters first in serpentine grid order, then stops inside each zone. Splitting into a Stage-1 Zone-ML TSP (`val_zone_auc = 0.9578`) plus Stage-2 soft zone progression (`gamma = 600.0`) cut ALMRRC disparity to **0.0130** (-36.6% vs. Raw OR-Tools, -23.5% vs. Zone-Markov).
 
 ## Outputs
 

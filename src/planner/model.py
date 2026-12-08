@@ -8,14 +8,18 @@ from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
+from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 from sklearn.metrics import roc_auc_score
 
 from planner.data import Route
 from planner.features import (
     FEATURE_NAMES,
     ZoneMarkov,
+    build_route_zone_graph,
     build_training_dataset,
+    build_zone_training_dataset,
     extract_route_edge_features,
+    extract_zone_edge_features,
 )
 from planner.metrics import almrrc_score
 from planner.solver import solve_route
@@ -36,7 +40,9 @@ class EdgePreferenceModel:
         self.k_negatives = k_negatives
         self.zone_markov = ZoneMarkov()
         self.clf: lgb.LGBMClassifier | None = None
+        self.zone_clf: lgb.LGBMClassifier | None = None
         self.best_alpha: float = 0.0
+        self.best_gamma: float = 0.0
         self.best_zone_alpha: float = 0.0
         self.train_summary: dict[str, float] = {}
         self.metadata: dict = {}
@@ -49,7 +55,7 @@ class EdgePreferenceModel:
         tune_limit_routes: int = 40,
         solver_time_limit_ms: int = 250,
     ) -> dict[str, float]:
-        """Fit ZoneMarkov and LightGBM, evaluate val metrics, and tune alpha on val split."""
+        """Fit ZoneMarkov, stop LightGBM, and Stage-1 zone LightGBM, then tune alpha/gamma on val."""
         self.zone_markov = ZoneMarkov().fit(train_routes)
         X_train, y_train = build_training_dataset(train_routes, self.zone_markov, k_negatives=self.k_negatives)
         if len(y_train) == 0:
@@ -66,12 +72,34 @@ class EdgePreferenceModel:
         )
         self.clf.fit(X_train, y_train)
 
+        Xz_train, yz_train = build_zone_training_dataset(train_routes, self.zone_markov)
+        if len(yz_train) > 0 and len(set(yz_train.tolist())) == 2:
+            self.zone_clf = lgb.LGBMClassifier(
+                n_estimators=200,
+                learning_rate=0.05,
+                num_leaves=31,
+                min_child_samples=10,
+                random_state=42,
+                n_jobs=-1,
+                verbose=-1,
+            )
+            self.zone_clf.fit(Xz_train, yz_train)
+        else:
+            self.zone_clf = None
+
         eval_routes = val_routes if val_routes else train_routes[: min(10, len(train_routes))]
         X_val, y_val = build_training_dataset(eval_routes, self.zone_markov, k_negatives=self.k_negatives)
         val_auc = 0.5
         if len(y_val) > 0 and len(set(y_val.tolist())) == 2:
             val_probs = self.clf.predict_proba(X_val)[:, 1]
             val_auc = float(roc_auc_score(y_val, val_probs))
+
+        val_zone_auc = 0.5
+        if self.zone_clf is not None:
+            Xz_val, yz_val = build_zone_training_dataset(eval_routes, self.zone_markov)
+            if len(yz_val) > 0 and len(set(yz_val.tolist())) == 2:
+                val_zone_probs = self.zone_clf.predict_proba(Xz_val)[:, 1]
+                val_zone_auc = float(roc_auc_score(yz_val, val_zone_probs))
 
         top1_hits = 0
         top1_total = 0
@@ -89,8 +117,10 @@ class EdgePreferenceModel:
                 top1_total += 1
         val_top1 = float(top1_hits / max(1, top1_total))
 
-        self.best_alpha, best_val_score = self._tune_alpha(
-            tune_slice, alpha_grid, zone_only=False, time_limit_ms=solver_time_limit_ms
+        ml_alphas = tuple(a for a in alpha_grid if a <= 1.0) or alpha_grid
+        gamma_grid = (0.0, 300.0, 600.0) if self.zone_clf is not None else (0.0,)
+        self.best_alpha, self.best_gamma, best_val_score = self._tune_alpha_gamma(
+            tune_slice, ml_alphas, gamma_grid, time_limit_ms=solver_time_limit_ms
         )
         self.best_zone_alpha, best_zone_score = self._tune_alpha(
             tune_slice, alpha_grid, zone_only=True, time_limit_ms=solver_time_limit_ms
@@ -99,13 +129,133 @@ class EdgePreferenceModel:
         self.train_summary = {
             "train_edges": float(len(y_train)),
             "val_auc": val_auc,
+            "val_zone_auc": val_zone_auc,
             "val_top1_acc": val_top1,
             "best_alpha": self.best_alpha,
+            "best_gamma": self.best_gamma,
             "val_almrrc_ml": best_val_score,
             "best_zone_alpha": self.best_zone_alpha,
             "val_almrrc_zone": best_zone_score,
         }
         return dict(self.train_summary)
+
+    def solve_zone_order(
+        self,
+        route: Route,
+        stop_ids: list[str],
+        start_stop_id: str | None = None,
+        time_limit_ms: int = 40,
+    ) -> tuple[dict[str, int], str]:
+        """Stage-1 open-path OR-Tools zone sequence solver using zone_clf probabilities."""
+        start_id = (
+            start_stop_id
+            if start_stop_id is not None
+            else (route.depot_id if route.depot_id in stop_ids else stop_ids[0])
+        )
+        zones, centroids, min_tt, ranks, start_zone = build_route_zone_graph(route, stop_ids, start_id)
+        zone_clf = getattr(self, "zone_clf", None)
+        nz = len(zones)
+        if nz <= 2 or zone_clf is None:
+            return {z: idx for idx, z in enumerate(zones)}, start_zone
+
+        Xz, pairs = extract_zone_edge_features(zones, centroids, min_tt, ranks, self.zone_markov)
+        zp = np.zeros((nz, nz), dtype=np.float64)
+        if len(pairs) > 0:
+            p_hat = zone_clf.predict_proba(Xz)[:, 1]
+            for (i, j), p in zip(pairs, p_hat):
+                zp[i, j] = float(np.clip(p, 0.0, 1.0))
+
+        sink = nz
+        manager = pywrapcp.RoutingIndexManager(nz + 1, 1, [0], [sink])
+        routing = pywrapcp.RoutingModel(manager)
+        mat = [
+            [
+                0
+                if (i == j or i == sink or j == sink)
+                else max(
+                    0,
+                    int(
+                        round(
+                            min_tt[zones[i]][zones[j]] * (1.0 + 4.0 * (1.0 - zp[i, j]))
+                            + 600.0 * (1.0 - zp[i, j])
+                        )
+                    ),
+                )
+                for j in range(nz + 1)
+            ]
+            for i in range(nz + 1)
+        ]
+        cb_idx = routing.RegisterTransitCallback(
+            lambda fi, ti: mat[manager.IndexToNode(fi)][manager.IndexToNode(ti)]
+        )
+        routing.SetArcCostEvaluatorOfAllVehicles(cb_idx)
+
+        params = pywrapcp.DefaultRoutingSearchParameters()
+        params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+        params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+        params.time_limit.FromMilliseconds(max(10, int(time_limit_ms)))
+        sol = routing.SolveWithParameters(params)
+
+        order: list[str] = []
+        if sol is not None:
+            idx = routing.Start(0)
+            while not routing.IsEnd(idx):
+                node = manager.IndexToNode(idx)
+                if node != sink:
+                    order.append(zones[node])
+                idx = sol.Value(routing.NextVar(idx))
+        else:
+            visited = [False] * nz
+            curr = 0
+            visited[0] = True
+            order.append(zones[0])
+            for _ in range(nz - 1):
+                nxt = min((j for j in range(nz) if not visited[j]), key=lambda j: mat[curr][j])
+                visited[nxt] = True
+                order.append(zones[nxt])
+                curr = nxt
+
+        return {z: rank for rank, z in enumerate(order)}, start_zone
+
+    def _tune_alpha_gamma(
+        self,
+        routes: list[Route],
+        alpha_grid: tuple[float, ...],
+        gamma_grid: tuple[float, ...],
+        time_limit_ms: int,
+    ) -> tuple[float, float, float]:
+        cached = []
+        for r in routes:
+            ids = list(r.stops.keys())
+            probs = self.predict_edge_probs(r, ids, zone_only=False)
+            z_ranks, start_z = self.solve_zone_order(r, ids, start_stop_id=r.depot_id)
+            cached.append((r, ids, probs, z_ranks, start_z))
+
+        best_a = float(alpha_grid[0])
+        best_g = float(gamma_grid[0])
+        best_score = float("inf")
+        stop_ms = max(10, time_limit_ms - 40) if time_limit_ms >= 100 else time_limit_ms
+        for alpha in alpha_grid:
+            for gamma in gamma_grid:
+                scores: list[float] = []
+                for r, ids, probs, z_ranks, start_z in cached:
+                    cost = self._cost_matrix_from_probs(
+                        r,
+                        ids,
+                        probs,
+                        alpha=float(alpha),
+                        gamma=float(gamma),
+                        zone_ranks=z_ranks,
+                        start_zone=start_z,
+                    )
+                    res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=stop_ms)
+                    scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
+                mean_score = float(np.mean(scores)) if scores else 0.0
+                if mean_score < best_score:
+                    best_score = mean_score
+                    best_a = float(alpha)
+                    best_g = float(gamma)
+        return best_a, best_g, best_score
 
     def _tune_alpha(
         self,
@@ -177,23 +327,45 @@ class EdgePreferenceModel:
         stop_ids: list[str],
         probs: np.ndarray | None,
         alpha: float,
+        gamma: float = 0.0,
+        zone_ranks: dict[str, int] | None = None,
+        start_zone: str = "__START__",
     ) -> list[list[int]]:
         n = len(stop_ids)
-        if alpha == 0.0 or probs is None:
+        if alpha == 0.0 and gamma == 0.0:
             return [
                 [0 if i == j else int(round(route.travel_times[stop_ids[i]][stop_ids[j]])) for j in range(n)]
                 for i in range(n)
             ]
+
+        ranks = zone_ranks or {}
+        start_id = route.depot_id if route.depot_id in stop_ids else stop_ids[0]
+        stop_zones = [
+            start_zone if (sid == start_id and start_zone == "__START__") else route.stops[sid].zone_id
+            for sid in stop_ids
+        ]
         matrix: list[list[int]] = []
         for i, u in enumerate(stop_ids):
+            ru = ranks.get(stop_zones[i])
             row: list[int] = []
             for j, v in enumerate(stop_ids):
                 if i == j:
                     row.append(0)
                 else:
                     tt = route.travel_times[u][v]
-                    mult = 1.0 + alpha * (1.0 - float(probs[i, j]))
-                    row.append(max(0, int(round(tt * mult))))
+                    mult = 1.0 if (alpha == 0.0 or probs is None) else (1.0 + alpha * (1.0 - float(probs[i, j])))
+                    pen = 0.0
+                    if gamma > 0.0 and ru is not None:
+                        rv = ranks.get(stop_zones[j])
+                        if rv is not None:
+                            diff = rv - ru
+                            if diff == 1:
+                                pen = 0.2 * gamma
+                            elif diff > 1:
+                                pen = gamma * diff
+                            elif diff < 0:
+                                pen = 1.5 * gamma * abs(diff)
+                    row.append(max(0, int(round(tt * mult + pen))))
             matrix.append(row)
         return matrix
 
@@ -203,15 +375,37 @@ class EdgePreferenceModel:
         stop_ids: list[str],
         alpha: float | None = None,
         zone_only: bool = False,
+        gamma: float | None = None,
     ) -> list[list[int]]:
-        """Build integer OR-Tools cost matrix: round(travel_time * (1 + alpha * (1 - p_hat)))."""
+        """Build integer OR-Tools cost matrix combining stop-ML probabilities and Stage-1 zone order."""
         eff_alpha = (
             float(alpha)
             if alpha is not None
             else (self.best_zone_alpha if zone_only else self.best_alpha)
         )
+        if zone_only or (alpha == 0.0 and gamma is None):
+            eff_gamma = 0.0
+        elif gamma is not None:
+            eff_gamma = float(gamma)
+        else:
+            eff_gamma = float(getattr(self, "best_gamma", 0.0))
+
         probs = None if eff_alpha == 0.0 else self.predict_edge_probs(route, stop_ids, zone_only=zone_only)
-        return self._cost_matrix_from_probs(route, stop_ids, probs, alpha=eff_alpha)
+        zone_ranks: dict[str, int] | None = None
+        start_zone = "__START__"
+        if eff_gamma > 0.0:
+            start_id = route.depot_id if route.depot_id in stop_ids else stop_ids[0]
+            zone_ranks, start_zone = self.solve_zone_order(route, stop_ids, start_stop_id=start_id)
+
+        return self._cost_matrix_from_probs(
+            route,
+            stop_ids,
+            probs,
+            alpha=eff_alpha,
+            gamma=eff_gamma,
+            zone_ranks=zone_ranks,
+            start_zone=start_zone,
+        )
 
     def feature_importances(self) -> list[tuple[str, float]]:
         """Return LightGBM feature importances sorted descending."""

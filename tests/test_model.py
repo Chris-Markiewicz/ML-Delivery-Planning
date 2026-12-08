@@ -100,3 +100,73 @@ def test_model_assigns_low_probability_to_far_rank_stops(make_synthetic_route):
         far_probs.append(probs[i, ranked[-1]])
     assert float(sum(far_probs) / len(far_probs)) < float(sum(near_probs) / len(near_probs))
     assert float(sum(far_probs) / len(far_probs)) < 0.25
+
+
+def test_parse_zone_coords_extracts_grid_components():
+    from planner.features import ZONE_FEATURE_NAMES, parse_zone_coords
+
+    assert len(ZONE_FEATURE_NAMES) == 10
+    assert parse_zone_coords("B-36.2G") == ("B", 36, 2, 7)
+    assert parse_zone_coords("UNKNOWN") == ("", -999, -999, -999)
+
+
+def test_hierarchical_zone_order_guides_serpentine_route():
+    import math
+    from planner.data import Route, Stop
+
+    def make_serpentine_route(route_id: str, date_str: str) -> Route:
+        zones = ["A-1.1A", "A-1.2A", "A-1.2B", "A-1.1B"]
+        coords = {
+            "D0": (34.00, -118.00),
+            "A-1.1A": (34.01, -118.01),
+            "A-1.2A": (34.02, -118.01),
+            "A-1.2B": (34.02, -118.02),
+            "A-1.1B": (34.01, -118.02),
+        }
+        stops = {
+            "D0": Stop("D0", 34.00, -118.00, "Station", "UNKNOWN", "UNKNOWN", 0, 0.0, 0.0, None, None)
+        }
+        seq = ["D0"]
+        idx = 1
+        for z in zones:
+            lat, lng = coords[z]
+            for k in range(3):
+                sid = f"S{idx:02d}"
+                stops[sid] = Stop(
+                    sid,
+                    lat + 0.0002 * k,
+                    lng + 0.0002 * k,
+                    "Dropoff",
+                    z,
+                    "A-1",
+                    1,
+                    1000.0,
+                    60.0,
+                    None,
+                    None,
+                )
+                seq.append(sid)
+                idx += 1
+        all_ids = list(stops.keys())
+        tt = {}
+        for u in all_ids:
+            tt[u] = {}
+            for v in all_ids:
+                if u == v:
+                    tt[u][v] = 0.0
+                else:
+                    d = math.hypot(stops[u].lat - stops[v].lat, stops[u].lng - stops[v].lng) * 111000.0
+                    tt[u][v] = max(15.0, round(d / 10.0, 1))
+        return Route(route_id, "ST1", date_str, "08:00:00", "High", "D0", stops, tt, seq)
+
+    train = [make_serpentine_route(f"ST{i}", f"2018-07-{i + 1:02d}") for i in range(8)]
+    val = [make_serpentine_route(f"SV{i}", f"2018-08-{i + 1:02d}") for i in range(3)]
+    model = EdgePreferenceModel()
+    summary = model.fit(train, val, alpha_grid=(0.0, 0.25), solver_time_limit_ms=40)
+    assert model.zone_clf is not None
+    assert "val_zone_auc" in summary
+    assert "best_gamma" in summary
+
+    ranks, start_z = model.solve_zone_order(val[0], list(val[0].stops.keys()), start_stop_id=val[0].depot_id)
+    assert ranks[start_z] == 0
+    assert set(ranks.keys()) == {start_z, "A-1.1A", "A-1.2A", "A-1.2B", "A-1.1B"}

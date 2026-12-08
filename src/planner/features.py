@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections import Counter, defaultdict
 
 import numpy as np
 
 from planner.data import Route
+
+ZONE_COORD_RE = re.compile(r"^([A-Za-z]+)-(\d+)\.(\d+)([A-Za-z]+)$")
+
+ZONE_FEATURE_NAMES: tuple[str, ...] = (
+    "min_travel_time_sec",
+    "centroid_haversine_m",
+    "zone_time_rank",
+    "same_region",
+    "abs_major_diff",
+    "abs_minor_diff",
+    "abs_letter_diff",
+    "same_superzone",
+    "zone_markov_logprob",
+    "superzone_markov_logprob",
+)
 
 FEATURE_NAMES: tuple[str, ...] = (
     "travel_time_sec",
@@ -177,4 +193,139 @@ def build_training_dataset(
 
     if not rows:
         return np.zeros((0, len(FEATURE_NAMES)), dtype=np.float32), np.zeros((0,), dtype=np.int32)
+    return np.asarray(rows, dtype=np.float32), np.asarray(labels, dtype=np.int32)
+
+
+def parse_zone_coords(zone_id: str) -> tuple[str, int, int, int]:
+    """Parse structured zone_id '<Region>-<Major>.<Minor><Letter>' into grid coordinates."""
+    match = ZONE_COORD_RE.match(zone_id or "")
+    if not match:
+        return ("", -999, -999, -999)
+    region, major, minor, letters = match.groups()
+    letter_val = sum((ord(ch.upper()) - 64) * (26**i) for i, ch in enumerate(reversed(letters)))
+    return (region.upper(), int(major), int(minor), letter_val)
+
+
+def build_route_zone_graph(
+    route: Route,
+    stop_ids: list[str],
+    start_stop_id: str,
+) -> tuple[list[str], dict[str, tuple[float, float]], dict[str, dict[str, float]], dict[str, dict[str, int]], str]:
+    """Group stop_ids by zone_id and compute zone centroids, min travel times, and ranks."""
+    start_stop = route.stops[start_stop_id]
+    start_zone = "__START__" if (start_stop_id == route.depot_id or start_stop.zone_id == "UNKNOWN") else start_stop.zone_id
+
+    z_stops: dict[str, list[str]] = {start_zone: [start_stop_id]} if start_zone == "__START__" else {start_zone: []}
+    for sid in stop_ids:
+        if sid == start_stop_id and start_zone == "__START__":
+            continue
+        z = route.stops[sid].zone_id
+        if z == "UNKNOWN":
+            continue
+        z_stops.setdefault(z, []).append(sid)
+
+    zones = [start_zone, *[z for z in z_stops if z != start_zone]]
+    centroids: dict[str, tuple[float, float]] = {
+        z: (
+            float(np.mean([route.stops[s].lat for s in z_stops[z]])),
+            float(np.mean([route.stops[s].lng for s in z_stops[z]])),
+        )
+        for z in zones
+    }
+    min_tt: dict[str, dict[str, float]] = {
+        z1: {
+            z2: (0.0 if z1 == z2 else min(route.travel_times[u][v] for u in z_stops[z1] for v in z_stops[z2]))
+            for z2 in zones
+        }
+        for z1 in zones
+    }
+    ranks: dict[str, dict[str, int]] = {
+        z1: {
+            z2: idx
+            for idx, z2 in enumerate(sorted((z for z in zones if z != z1), key=lambda z: min_tt[z1][z]))
+        }
+        for z1 in zones
+    }
+    return zones, centroids, min_tt, ranks, start_zone
+
+
+def _zone_feature_row(
+    z1: str,
+    z2: str,
+    min_tt_val: float,
+    centroid_dist_m: float,
+    rank: int,
+    zone_markov: ZoneMarkov,
+) -> list[float]:
+    reg1, maj1, min1, let1 = parse_zone_coords(z1)
+    reg2, maj2, min2, let2 = parse_zone_coords(z2)
+    same_reg = 1.0 if (reg1 and reg2 and reg1 == reg2) else 0.0
+    d_maj = float(abs(maj1 - maj2)) if same_reg else 50.0
+    d_min = float(abs(min1 - min2)) if same_reg else 20.0
+    d_let = float(abs(let1 - let2)) if same_reg else 26.0
+    sz1 = z1.split(".")[0] if "." in z1 else "UNKNOWN"
+    sz2 = z2.split(".")[0] if "." in z2 else "UNKNOWN"
+    same_sz = 1.0 if (sz1 == sz2 and sz1 != "UNKNOWN") else 0.0
+    return [
+        float(min_tt_val),
+        float(centroid_dist_m),
+        float(rank),
+        same_reg,
+        d_maj,
+        d_min,
+        d_let,
+        same_sz,
+        zone_markov.log_prob(z1, z2),
+        zone_markov.superzone_log_prob(sz1, sz2),
+    ]
+
+
+def extract_zone_edge_features(
+    zones: list[str],
+    centroids: dict[str, tuple[float, float]],
+    min_tt: dict[str, dict[str, float]],
+    ranks: dict[str, dict[str, int]],
+    zone_markov: ZoneMarkov,
+) -> tuple[np.ndarray, list[tuple[int, int]]]:
+    """Extract directed zone-pair features for all (i != j, j != 0) transitions."""
+    rows: list[list[float]] = []
+    pairs: list[tuple[int, int]] = []
+    for i, u in enumerate(zones):
+        for j, v in enumerate(zones):
+            if i == j or j == 0:
+                continue
+            cd = haversine_m(centroids[u][0], centroids[u][1], centroids[v][0], centroids[v][1])
+            rows.append(_zone_feature_row(u, v, min_tt[u][v], cd, ranks[u][v], zone_markov))
+            pairs.append((i, j))
+    if not rows:
+        return np.zeros((0, len(ZONE_FEATURE_NAMES)), dtype=np.float32), []
+    return np.asarray(rows, dtype=np.float32), pairs
+
+
+def build_zone_training_dataset(
+    routes: list[Route],
+    zone_markov: ZoneMarkov,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build binary zone-transition training dataset from deduplicated first-visit zone order."""
+    rows: list[list[float]] = []
+    labels: list[int] = []
+    for route in routes:
+        ids = list(route.stops.keys())
+        zones, centroids, min_tt, ranks, start_zone = build_route_zone_graph(route, ids, route.depot_id)
+        dedup = [start_zone]
+        seen = {start_zone}
+        for sid in route.actual_sequence[1:]:
+            z = route.stops[sid].zone_id
+            if z != "UNKNOWN" and z not in seen:
+                seen.add(z)
+                dedup.append(z)
+        for u, v_true in zip(dedup[:-1], dedup[1:]):
+            for v in zones:
+                if v == u or v == start_zone:
+                    continue
+                cd = haversine_m(centroids[u][0], centroids[u][1], centroids[v][0], centroids[v][1])
+                rows.append(_zone_feature_row(u, v, min_tt[u][v], cd, ranks[u][v], zone_markov))
+                labels.append(1 if v == v_true else 0)
+    if not rows:
+        return np.zeros((0, len(ZONE_FEATURE_NAMES)), dtype=np.float32), np.zeros((0,), dtype=np.int32)
     return np.asarray(rows, dtype=np.float32), np.asarray(labels, dtype=np.int32)

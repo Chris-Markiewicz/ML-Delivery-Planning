@@ -67,9 +67,13 @@ def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) 
             cost = None
         elif mode == "zone":
             cost = model.build_cost_matrix(r, ids, zone_only=True)
+            stop_ms = solver_ms
         else:
             cost = model.build_cost_matrix(r, ids, zone_only=False)
-        res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=solver_ms)
+            stop_ms = max(10, solver_ms - 40) if solver_ms >= 100 else solver_ms
+        if mode == "raw":
+            stop_ms = solver_ms
+        res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=stop_ms)
         seqs[r.route_id] = res.sequence
         scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
         travels.append(route_travel_time(res.sequence, r.travel_times) / 60.0)

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "delivery-planner"
+version = "0.1.0"
+description = "ML-guided delivery routing and low-churn mid-day rerouting on Amazon almrrc2021"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "pandas",
+    "lightgbm",
+    "ortools",
+    "folium",
+    "scikit-learn",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+delivery-planner = "planner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

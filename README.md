@@ -34,32 +34,46 @@ python -m venv .venv
 # Run offline unit & integration tests (zero network needed)
 .venv\Scripts\pytest -v
 
-# Download almrrc2021 (~2.5 GB), train on default station (~300 routes), benchmark, and render map
+# Download almrrc2021 (~2.5 GB), train across 5 U.S. metros (or default station), benchmark in parallel, and render map
 .venv\Scripts\python -m planner.cli download
-.venv\Scripts\python -m planner.cli train
-.venv\Scripts\python -m planner.cli evaluate
+.venv\Scripts\python -m planner.cli train --station DLA3,DSE4,DCH3,DAU1,DBO2
+.venv\Scripts\python -m planner.cli evaluate --workers 8
 .venv\Scripts\python -m planner.cli demo --scenario dwell_delay
 ```
 
-Pass `--full` to `train` to fit across all 6,112 training routes (all 5 U.S. metro areas).
+Pass `--full` to `train` to fit across all 6,112 training routes (all 17 stations).
 
-## Benchmark Snapshot (`almrrc2021`, Station `DBO2`, Chronological 207 / 44 / 45 Split)
+## Benchmark Snapshot (`almrrc2021`, 5 U.S. Metros: `DLA3,DSE4,DCH3,DAU1,DBO2`, 1,037 / 222 / 222 Split)
 
 Full report in [`artifacts/benchmark.md`](artifacts/benchmark.md) and interactive map in [`artifacts/route_demo.html`](artifacts/route_demo.html) (**[Live Demo](https://chris-markiewicz.github.io/ML-Delivery-Planning/)**).
 
 | Method | Mean ALMRRC Score (lower=better) | Mean Travel (min) | On-Time Window % | Median Solve (ms) |
 | :--- | ---: | ---: | ---: | ---: |
-| Raw OR-Tools | 0.0205 | 157.3 | 99.8% | 255.9 |
-| Zone-Markov OR-Tools | 0.0170 (-17.1%) | 158.6 | 99.1% | 253.3 |
-| Hierarchical ML-Guided OR-Tools (`zone_auc=0.9578`) | **0.0130** (-36.6%) | 173.3 | 98.8% | 214.9 |
+| Raw OR-Tools | 0.0143 | 169.8 | 99.0% | 261.5 |
+| Zone-Markov OR-Tools | 0.0121 (-15.4%) | 168.6 | **99.1%** | 255.9 |
+| Hierarchical ML-Guided OR-Tools (`zone_auc=0.9444`) | **0.0093** (-35.0%) | 178.8 | 98.7% | 216.0 |
+
+### Per-City Generalization (Held-Out Test Split, 222 Routes)
+
+| Station | City | Test Routes | Raw ALMRRC | Zone-Markov ALMRRC | ML-Guided ALMRRC | Gain vs Raw |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `DAU1` | Austin | 32 | 0.0168 | 0.0151 | **0.0138** | -17.6% |
+| `DBO2` | Boston | 45 | 0.0211 | 0.0172 | **0.0128** | -39.1% |
+| `DCH3` | Chicago | 40 | 0.0150 | 0.0119 | **0.0096** | -36.0% |
+| `DLA3` | Los Angeles | 38 | 0.0108 | 0.0091 | **0.0071** | -34.0% |
+| `DSE4` | Seattle | 67 | 0.0100 | 0.0089 | **0.0058** | -42.0% |
+
+### Mid-Day Disruption & Low-Churn Rerouting
 
 | Mid-Day Disruption | Keep Plan Late (min) | Naive Reroute Churn | Low-Churn ML Reroute Late (min) | Low-Churn Edge Churn | Reroute Median (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `dwell_delay` (+30 min) | 16.1 | 33.8% | **0.2** | **3.3%** (10.2x less) | 253.2 |
-| `zone_slowdown` (1.6x zone) | 6.4 | 33.5% | **0.0** | **2.9%** (11.6x less) | 253.3 |
-| `rush_stop` (+1 urgent stop) | 196.5 | 35.0% | **0.0** | **5.5%** (6.4x less) | 253.3 |
+| `dwell_delay` (+30 min) | 22.0 | 34.0% | **0.9** | **4.7%** (7.2x less) | 254.0 |
+| `zone_slowdown` (1.6x zone) | 12.8 | 34.4% | **0.2** | **3.3%** (10.4x less) | 254.2 |
+| `rush_stop` (+1 urgent stop) | 209.1 | 37.2% | **0.6** | **9.2%** (4.0x less) | 254.2 |
 
-**Key modeling takeaway:** Flat stop-level ML (`0.0205`) plateaued because drivers sequence macro zone clusters first in serpentine grid order, then stops inside each zone. Splitting into a Stage-1 Zone-ML TSP (`val_zone_auc = 0.9578`) plus Stage-2 soft zone progression (`gamma = 600.0`) cut ALMRRC disparity to **0.0130** (-36.6% vs. Raw OR-Tools, -23.5% vs. Zone-Markov).
+**Key modeling takeaways:**
+- **Hierarchical zone + stop routing wins in every city:** Flat stop-level ML plateaued because drivers sequence macro zone clusters in serpentine grid order before ordering stops within each zone. Stage-1 Zone-ML TSP (`val_zone_auc = 0.9444`) + Stage-2 progression penalty (`gamma = 600.0`) cuts ALMRRC disparity to **0.0093** (-35.0% vs. Raw OR-Tools, -23.1% vs. Zone-Markov) across all 5 metros for +9.0 min travel.
+- **Gamma Pareto tradeoff (validation):** Raising `gamma` from `0 -> 50 -> 300 -> 600` moves validation ALMRRC from `0.0122 -> 0.0095 -> 0.0087 -> 0.0078` while travel moves from `171.0 -> 180.9 -> 180.9 -> 178.7 min`.
 
 ## Outputs
 

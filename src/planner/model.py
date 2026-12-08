@@ -21,7 +21,7 @@ from planner.features import (
     extract_route_edge_features,
     extract_zone_edge_features,
 )
-from planner.metrics import almrrc_score
+from planner.metrics import almrrc_score, route_travel_time
 from planner.solver import solve_route
 
 
@@ -44,6 +44,7 @@ class EdgePreferenceModel:
         self.best_alpha: float = 0.0
         self.best_gamma: float = 0.0
         self.best_zone_alpha: float = 0.0
+        self.gamma_pareto: list[dict] = []
         self.train_summary: dict[str, float] = {}
         self.metadata: dict = {}
 
@@ -118,7 +119,7 @@ class EdgePreferenceModel:
         val_top1 = float(top1_hits / max(1, top1_total))
 
         ml_alphas = tuple(a for a in alpha_grid if a <= 1.0) or alpha_grid
-        gamma_grid = (0.0, 300.0, 600.0) if self.zone_clf is not None else (0.0,)
+        gamma_grid = (0.0, 50.0, 150.0, 300.0, 600.0) if self.zone_clf is not None else (0.0,)
         self.best_alpha, self.best_gamma, best_val_score = self._tune_alpha_gamma(
             tune_slice, ml_alphas, gamma_grid, time_limit_ms=solver_time_limit_ms
         )
@@ -234,10 +235,12 @@ class EdgePreferenceModel:
         best_a = float(alpha_grid[0])
         best_g = float(gamma_grid[0])
         best_score = float("inf")
+        grid_results: dict[tuple[float, float], tuple[float, float]] = {}
         stop_ms = max(10, time_limit_ms - 40) if time_limit_ms >= 100 else time_limit_ms
         for alpha in alpha_grid:
             for gamma in gamma_grid:
                 scores: list[float] = []
+                travels: list[float] = []
                 for r, ids, probs, z_ranks, start_z in cached:
                     cost = self._cost_matrix_from_probs(
                         r,
@@ -250,11 +253,23 @@ class EdgePreferenceModel:
                     )
                     res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=stop_ms)
                     scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
+                    travels.append(route_travel_time(res.sequence, r.travel_times) / 60.0)
                 mean_score = float(np.mean(scores)) if scores else 0.0
+                mean_travel = float(np.mean(travels)) if travels else 0.0
+                grid_results[(float(alpha), float(gamma))] = (mean_score, mean_travel)
                 if mean_score < best_score:
                     best_score = mean_score
                     best_a = float(alpha)
                     best_g = float(gamma)
+
+        self.gamma_pareto = [
+            {
+                "gamma": float(g),
+                "almrrc_score": grid_results[(best_a, float(g))][0],
+                "travel_min": grid_results[(best_a, float(g))][1],
+            }
+            for g in gamma_grid
+        ]
         return best_a, best_g, best_score
 
     def _tune_alpha(

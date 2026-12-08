@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -58,42 +60,56 @@ def _cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
-def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) -> tuple[dict, dict[str, list[str]]]:
-    scores, travels, on_times, runtimes = [], [], [], []
-    seqs: dict[str, list[str]] = {}
-    for r in routes:
-        ids = list(r.stops.keys())
-        if mode == "raw":
-            cost = None
-        elif mode == "zone":
-            cost = model.build_cost_matrix(r, ids, zone_only=True)
-            stop_ms = solver_ms
-        else:
-            cost = model.build_cost_matrix(r, ids, zone_only=False)
-            stop_ms = max(10, solver_ms - 40) if solver_ms >= 100 else solver_ms
-        if mode == "raw":
-            stop_ms = solver_ms
-        res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=stop_ms)
-        seqs[r.route_id] = res.sequence
-        scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
-        travels.append(route_travel_time(res.sequence, r.travel_times) / 60.0)
-        on_times.append(evaluate_eta_kpis(compute_etas(r, res.sequence))["on_time_rate"] * 100.0)
-        runtimes.append(res.runtime_ms)
+_WORKER_MODEL: EdgePreferenceModel | None = None
 
-    label_map = {
-        "raw": "Raw OR-Tools",
-        "zone": "Zone-Markov OR-Tools",
-        "ml": "ML-Guided OR-Tools",
-    }
-    row = {
-        "method": label_map[mode],
-        "almrrc_score": float(np.mean(scores)),
-        "travel_min": float(np.mean(travels)),
-        "on_time_pct": float(np.mean(on_times)),
-        "median_ms": float(np.median(runtimes)),
-        "p95_ms": float(np.percentile(runtimes, 95)),
-    }
-    return row, seqs
+
+def _init_eval_worker(model_path: str) -> None:
+    global _WORKER_MODEL
+    _WORKER_MODEL = EdgePreferenceModel.load(Path(model_path))
+
+
+def _evaluate_route_with_model(r, model: EdgePreferenceModel, solver_ms: int) -> dict:
+    ids = list(r.stops.keys())
+    ml_stop_ms = max(10, solver_ms - 40) if solver_ms >= 100 else solver_ms
+
+    modes_out: dict[str, dict] = {}
+    ml_seq: list[str] = []
+    for mode, cost, limit_ms in (
+        ("raw", None, solver_ms),
+        ("zone", model.build_cost_matrix(r, ids, zone_only=True), solver_ms),
+        ("ml", model.build_cost_matrix(r, ids, zone_only=False), ml_stop_ms),
+    ):
+        res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=limit_ms)
+        if mode == "ml":
+            ml_seq = res.sequence
+        modes_out[mode] = {
+            "almrrc": almrrc_score(r.actual_sequence, res.sequence, r.travel_times),
+            "travel_min": route_travel_time(res.sequence, r.travel_times) / 60.0,
+            "on_time_pct": evaluate_eta_kpis(compute_etas(r, res.sequence))["on_time_rate"] * 100.0,
+            "runtime_ms": res.runtime_ms,
+        }
+
+    disruptions: dict[str, dict] = {}
+    for scenario in SCENARIOS:
+        cmp = benchmark_disruption(r, ml_seq, model, scenario=scenario, beta=0.35, time_limit_ms=solver_ms)
+        disruptions[scenario] = {
+            key: {
+                "late_stops": cmp[key]["kpis"]["late_stops"],
+                "late_min": cmp[key]["kpis"]["total_late_sec"] / 60.0,
+                "churn_pct": cmp[key]["churn_rate"] * 100.0,
+                "ms": cmp[key]["runtime_ms"],
+            }
+            for key in ("keep_plan", "naive_reroute", "low_churn_reroute")
+        }
+
+    return {"station": r.station_code, "modes": modes_out, "disruptions": disruptions}
+
+
+def _eval_single_route(args: tuple) -> dict:
+    route, solver_ms = args
+    if _WORKER_MODEL is None:
+        raise RuntimeError("Worker model not initialized")
+    return _evaluate_route_with_model(route, _WORKER_MODEL, solver_ms)
 
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
@@ -107,10 +123,58 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         print("WARNING: test split empty (< 3 routes in station); falling back to all loaded routes", file=sys.stderr)
     eval_set = test if test else routes
 
-    raw_row, _ = _eval_method(eval_set, model, "raw", args.solver_ms)
-    zone_row, _ = _eval_method(eval_set, model, "zone", args.solver_ms)
-    ml_row, ml_plans = _eval_method(eval_set, model, "ml", args.solver_ms)
-    routing_rows = [raw_row, zone_row, ml_row]
+    if args.workers > 1 and len(eval_set) > 1:
+        with ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_eval_worker,
+            initargs=(str(args.model),),
+        ) as pool:
+            per_route = list(pool.map(_eval_single_route, [(r, args.solver_ms) for r in eval_set]))
+    else:
+        per_route = [_evaluate_route_with_model(r, model, args.solver_ms) for r in eval_set]
+
+    label_map = (
+        ("raw", "Raw OR-Tools"),
+        ("zone", "Zone-Markov OR-Tools"),
+        ("ml", "ML-Guided OR-Tools"),
+    )
+    routing_rows = []
+    for mode, label in label_map:
+        runtimes = [item["modes"][mode]["runtime_ms"] for item in per_route]
+        routing_rows.append(
+            {
+                "method": label,
+                "almrrc_score": float(np.mean([item["modes"][mode]["almrrc"] for item in per_route])),
+                "travel_min": float(np.mean([item["modes"][mode]["travel_min"] for item in per_route])),
+                "on_time_pct": float(np.mean([item["modes"][mode]["on_time_pct"] for item in per_route])),
+                "median_ms": float(np.median(runtimes)),
+                "p95_ms": float(np.percentile(runtimes, 95)),
+            }
+        )
+
+    by_station: dict[str, list[dict]] = defaultdict(list)
+    for item in per_route:
+        by_station[item["station"]].append(item)
+    station_rows: list[dict] | None = None
+    if len(by_station) > 1:
+        station_rows = []
+        for st in sorted(by_station):
+            items = by_station[st]
+            raw_a = float(np.mean([it["modes"]["raw"]["almrrc"] for it in items]))
+            zone_a = float(np.mean([it["modes"]["zone"]["almrrc"] for it in items]))
+            ml_a = float(np.mean([it["modes"]["ml"]["almrrc"] for it in items]))
+            gain = ((ml_a - raw_a) / raw_a * 100.0) if raw_a > 0.0 else 0.0
+            station_rows.append(
+                {
+                    "station": st,
+                    "n_routes": len(items),
+                    "raw_almrrc": raw_a,
+                    "zone_almrrc": zone_a,
+                    "ml_almrrc": ml_a,
+                    "gain_vs_raw_pct": gain,
+                    "ml_travel_min": float(np.mean([it["modes"]["ml"]["travel_min"] for it in items])),
+                }
+            )
 
     disruption_rows: list[dict] = []
     strategy_labels = {
@@ -119,25 +183,15 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         "low_churn_reroute": "Low-Churn ML Reroute (beta=0.35)",
     }
     for scenario in SCENARIOS:
-        agg = {k: {"late_stops": [], "late_min": [], "churn_pct": [], "ms": []} for k in strategy_labels}
-        for r in eval_set:
-            cmp = benchmark_disruption(
-                r, ml_plans[r.route_id], model, scenario=scenario, beta=0.35, time_limit_ms=args.solver_ms
-            )
-            for key in strategy_labels:
-                agg[key]["late_stops"].append(cmp[key]["kpis"]["late_stops"])
-                agg[key]["late_min"].append(cmp[key]["kpis"]["total_late_sec"] / 60.0)
-                agg[key]["churn_pct"].append(cmp[key]["churn_rate"] * 100.0)
-                agg[key]["ms"].append(cmp[key]["runtime_ms"])
         for key, label in strategy_labels.items():
             disruption_rows.append(
                 {
                     "scenario": scenario,
                     "strategy": label,
-                    "late_stops": float(np.mean(agg[key]["late_stops"])),
-                    "late_min": float(np.mean(agg[key]["late_min"])),
-                    "churn_pct": float(np.mean(agg[key]["churn_pct"])),
-                    "median_ms": float(np.median(agg[key]["ms"])),
+                    "late_stops": float(np.mean([it["disruptions"][scenario][key]["late_stops"] for it in per_route])),
+                    "late_min": float(np.mean([it["disruptions"][scenario][key]["late_min"] for it in per_route])),
+                    "churn_pct": float(np.mean([it["disruptions"][scenario][key]["churn_pct"] for it in per_route])),
+                    "median_ms": float(np.median([it["disruptions"][scenario][key]["ms"] for it in per_route])),
                 }
             )
 
@@ -155,6 +209,8 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         disruption_rows=disruption_rows,
         model_summary=model.train_summary,
         top_features=model.feature_importances(),
+        station_rows=station_rows,
+        gamma_pareto=getattr(model, "gamma_pareto", None),
     )
     print(f"Benchmark written to {out}")
     return 0
@@ -236,6 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--full", action="store_true")
     p_ev.add_argument("--model", default="artifacts/model.pkl")
     p_ev.add_argument("--solver-ms", type=int, default=250)
+    p_ev.add_argument("--workers", type=int, default=1)
     p_ev.add_argument("--out", default="artifacts/benchmark.md")
     p_ev.set_defaults(func=_cmd_evaluate)
 

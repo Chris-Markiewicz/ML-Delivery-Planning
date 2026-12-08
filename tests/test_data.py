@@ -141,3 +141,10 @@ def test_load_routes_caches_parsed_station_and_invalidates_on_change(synthetic_d
     assert len(cache_files) == 1
     routes2, skipped2 = load_routes(synthetic_dataset_dir, station="ST1")
     assert len(routes2) == len(routes1) and skipped2 == skipped1
+
+
+def test_load_routes_supports_comma_separated_stations(synthetic_dataset_dir: Path):
+    routes, skipped = load_routes(synthetic_dataset_dir, station="ST1,ST2")
+    assert skipped == 1
+    assert len(routes) == 20
+    assert {r.station_code for r in routes} == {"ST1", "ST2"}

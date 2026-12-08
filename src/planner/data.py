@@ -316,8 +316,14 @@ def load_routes(
         if not (data_dir / fname).exists():
             raise FileNotFoundError(f"Missing dataset file: {data_dir / fname}")
 
+    target_stations: list[str] | None = None
+    if station is not None and not full:
+        target_stations = sorted({s.strip() for s in station.split(",") if s.strip()})
+        if not target_stations:
+            return [], 0
+
     fingerprint = _dataset_fingerprint(data_dir)
-    scope_tag = "full" if full else (f"station_{station}" if station else "default")
+    scope_tag = "full" if full else (f"station_{'_'.join(target_stations)}" if target_stations else "default")
     cache_path = data_dir / f".cache_{scope_tag}.pkl"
     if cache_path.exists():
         try:
@@ -333,21 +339,22 @@ def load_routes(
     if not isinstance(raw_routes, dict):
         return [], 0
 
-    target_station = station
-    if target_station is None and not full:
+    if target_stations is None and not full:
         counts = Counter(
             str(meta.get("station_code", ""))
             for meta in raw_routes.values()
             if isinstance(meta, dict) and meta.get("station_code")
         )
-        target_station = _select_default_station(counts)
+        default_st = _select_default_station(counts)
+        target_stations = [default_st] if default_st is not None else None
 
     keep_ids: set[str] | None = None
-    if not full and target_station is not None:
+    if not full and target_stations is not None:
+        allowed = set(target_stations)
         keep_ids = {
             rid
             for rid, meta in raw_routes.items()
-            if isinstance(meta, dict) and str(meta.get("station_code", "")) == target_station
+            if isinstance(meta, dict) and str(meta.get("station_code", "")) in allowed
         }
 
     raw_packages = _load_filtered_json_entries(data_dir / "package_data.json", keep_ids)

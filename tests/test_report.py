@@ -104,3 +104,50 @@ def test_cli_raises_clean_error_on_empty_station_and_escapes_tooltip_html(synthe
     content = out_html.read_text(encoding="utf-8")
     assert "<script>alert(1)</script>" not in content
     assert "<img src=x>" not in content
+
+
+def test_cli_multi_station_parallel_evaluate_writes_station_and_pareto_tables(
+    synthetic_dataset_dir: Path, tmp_path: Path
+):
+    model_path = tmp_path / "multi_model.pkl"
+    bench_path = tmp_path / "multi_benchmark.md"
+
+    assert (
+        main(
+            [
+                "train",
+                "--data-dir",
+                str(synthetic_dataset_dir),
+                "--station",
+                "ST1,ST2",
+                "--solver-ms",
+                "30",
+                "--out",
+                str(model_path),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "evaluate",
+                "--data-dir",
+                str(synthetic_dataset_dir),
+                "--model",
+                str(model_path),
+                "--workers",
+                "2",
+                "--solver-ms",
+                "30",
+                "--out",
+                str(bench_path),
+            ]
+        )
+        == 0
+    )
+    md = bench_path.read_text(encoding="utf-8")
+    assert "Per-Station Generalization" in md
+    assert "ST1" in md
+    assert "ST2" in md
+    assert "Gamma Pareto Tradeoff" in md

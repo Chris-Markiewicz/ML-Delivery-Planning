@@ -24,6 +24,8 @@ def write_benchmark_markdown(
     disruption_rows: list[dict],
     model_summary: dict,
     top_features: list[tuple[str, float]],
+    station_rows: list[dict] | None = None,
+    gamma_pareto: list[dict] | None = None,
 ) -> Path:
     """Write benchmark results and model diagnostics to a GitHub-flavored Markdown report."""
     out_path = Path(out_path)
@@ -78,6 +80,38 @@ def write_benchmark_markdown(
             f"| `{row['scenario']}` | {row['strategy']} | {row['late_stops']:.2f} | "
             f"{row['late_min']:.1f} | {row['churn_pct']:.1f}% | {row['median_ms']:.1f} |"
         )
+
+    if station_rows:
+        lines.extend(
+            [
+                "",
+                "## Per-Station Generalization (Held-Out Test Split)",
+                "",
+                "| Station | Test Routes | Raw ALMRRC | Zone-Markov ALMRRC | ML-Guided ALMRRC | Gain vs Raw | ML Travel (min) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for row in station_rows:
+            lines.append(
+                f"| `{row['station']}` | {row['n_routes']} | {row['raw_almrrc']:.4f} | "
+                f"{row['zone_almrrc']:.4f} | {row['ml_almrrc']:.4f} | "
+                f"{row['gain_vs_raw_pct']:+.1f}% | {row['ml_travel_min']:.1f} |"
+            )
+
+    if gamma_pareto:
+        lines.extend(
+            [
+                "",
+                "## Gamma Pareto Tradeoff (Validation Split)",
+                "",
+                "| Gamma (Zone Penalty) | Mean ALMRRC Score | Mean Travel (min) |",
+                "| ---: | ---: | ---: |",
+            ]
+        )
+        for row in gamma_pareto:
+            lines.append(
+                f"| {row['gamma']:.0f} | {row['almrrc_score']:.4f} | {row['travel_min']:.1f} |"
+            )
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path

@@ -34,3 +34,18 @@ def test_solver_handles_two_stop_and_constant_matrix(make_synthetic_route):
     raw = raw_cost_matrix(route, list(route.stops.keys()))
     assert len(raw) == len(route.stops)
     assert all(raw[i][i] == 0 for i in range(len(raw)))
+
+
+def test_solver_supports_initial_sequence_warm_start_and_ignores_expired_negative_window(make_synthetic_route):
+    route = make_synthetic_route("R4", "2018-07-01", n_stops=8, seed=4)
+    ids = list(route.stops.keys())
+    res = solve_route(route, stop_ids=ids, initial_sequence=route.actual_sequence, time_limit_ms=50)
+    assert res.sequence[0] == route.depot_id
+    assert sorted(res.sequence) == sorted(ids)
+
+    # Expired negative window (-600s) must not crash or distort valid sequence
+    target = route.actual_sequence[-1]
+    expired = dataclasses.replace(route.stops[target], window_start_sec=-1200.0, window_end_sec=-600.0)
+    route_exp = dataclasses.replace(route, stops={**route.stops, target: expired})
+    res_exp = solve_route(route_exp, time_limit_ms=50)
+    assert sorted(res_exp.sequence) == sorted(ids)

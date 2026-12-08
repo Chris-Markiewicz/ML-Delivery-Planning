@@ -21,6 +21,14 @@ from planner.metrics import almrrc_score
 from planner.solver import solve_route
 
 
+def _stratified_sample(routes: list[Route], limit: int) -> list[Route]:
+    """Deterministically sample up to limit routes spread evenly across stations/order."""
+    if len(routes) <= limit:
+        return list(routes)
+    indices = np.linspace(0, len(routes) - 1, limit, dtype=int)
+    return [routes[int(i)] for i in indices]
+
+
 class EdgePreferenceModel:
     """Combines ZoneMarkov priors with LightGBM next-stop probability estimation."""
 
@@ -67,7 +75,7 @@ class EdgePreferenceModel:
 
         top1_hits = 0
         top1_total = 0
-        tune_slice = eval_routes[:tune_limit_routes]
+        tune_slice = _stratified_sample(eval_routes, tune_limit_routes)
         for r in tune_slice:
             ids = list(r.stops.keys())
             id_to_idx = {sid: idx for idx, sid in enumerate(ids)}
@@ -106,13 +114,19 @@ class EdgePreferenceModel:
         zone_only: bool,
         time_limit_ms: int,
     ) -> tuple[float, float]:
+        # Precompute stop IDs and edge probabilities once per route (independent of alpha).
+        cached = []
+        for r in routes:
+            ids = list(r.stops.keys())
+            probs = self.predict_edge_probs(r, ids, zone_only=zone_only)
+            cached.append((r, ids, probs))
+
         best_a = float(alpha_grid[0])
         best_score = float("inf")
         for alpha in alpha_grid:
             scores: list[float] = []
-            for r in routes:
-                ids = list(r.stops.keys())
-                cost = self.build_cost_matrix(r, ids, alpha=alpha, zone_only=zone_only)
+            for r, ids, probs in cached:
+                cost = self._cost_matrix_from_probs(r, ids, probs, alpha=float(alpha))
                 res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=time_limit_ms)
                 scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
             mean_score = float(np.mean(scores)) if scores else 0.0
@@ -157,6 +171,32 @@ class EdgePreferenceModel:
             probs[i, j] = float(np.clip(p, 0.0, 1.0))
         return probs
 
+    @staticmethod
+    def _cost_matrix_from_probs(
+        route: Route,
+        stop_ids: list[str],
+        probs: np.ndarray | None,
+        alpha: float,
+    ) -> list[list[int]]:
+        n = len(stop_ids)
+        if alpha == 0.0 or probs is None:
+            return [
+                [0 if i == j else int(round(route.travel_times[stop_ids[i]][stop_ids[j]])) for j in range(n)]
+                for i in range(n)
+            ]
+        matrix: list[list[int]] = []
+        for i, u in enumerate(stop_ids):
+            row: list[int] = []
+            for j, v in enumerate(stop_ids):
+                if i == j:
+                    row.append(0)
+                else:
+                    tt = route.travel_times[u][v]
+                    mult = 1.0 + alpha * (1.0 - float(probs[i, j]))
+                    row.append(max(0, int(round(tt * mult))))
+            matrix.append(row)
+        return matrix
+
     def build_cost_matrix(
         self,
         route: Route,
@@ -170,26 +210,8 @@ class EdgePreferenceModel:
             if alpha is not None
             else (self.best_zone_alpha if zone_only else self.best_alpha)
         )
-        n = len(stop_ids)
-        if eff_alpha == 0.0:
-            return [
-                [0 if i == j else int(round(route.travel_times[stop_ids[i]][stop_ids[j]])) for j in range(n)]
-                for i in range(n)
-            ]
-
-        probs = self.predict_edge_probs(route, stop_ids, zone_only=zone_only)
-        matrix: list[list[int]] = []
-        for i, u in enumerate(stop_ids):
-            row: list[int] = []
-            for j, v in enumerate(stop_ids):
-                if i == j:
-                    row.append(0)
-                else:
-                    tt = route.travel_times[u][v]
-                    mult = 1.0 + eff_alpha * (1.0 - float(probs[i, j]))
-                    row.append(max(0, int(round(tt * mult))))
-            matrix.append(row)
-        return matrix
+        probs = None if eff_alpha == 0.0 else self.predict_edge_probs(route, stop_ids, zone_only=zone_only)
+        return self._cost_matrix_from_probs(route, stop_ids, probs, alpha=eff_alpha)
 
     def feature_importances(self) -> list[tuple[str, float]]:
         """Return LightGBM feature importances sorted descending."""

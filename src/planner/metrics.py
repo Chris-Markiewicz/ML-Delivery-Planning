@@ -33,26 +33,28 @@ def _erp_norm_and_edits(
         if u != v and u in travel_times and v in travel_times[u]
     ]
     t_max = max(off_diag) if off_diag else 0.0
+    inv_max = (1.0 / t_max) if t_max > 0.0 else 0.0
 
-    def norm_cost(u: str, v: str) -> float:
-        if u == v or t_max <= 0.0:
-            return 0.0
-        return travel_times[u][v] / t_max
+    # Pre-index normalized substitution costs as plain Python lists for fast O(n^2) DP.
+    cost_rows = [
+        [0.0 if a == b else travel_times[a][b] * inv_max for b in predicted]
+        for a in actual
+    ]
 
     gap = 1.0
-    prev_cost = np.arange(m + 1, dtype=np.float64) * gap
-    prev_edits = np.arange(m + 1, dtype=np.int64)
+    prev_cost = [j * gap for j in range(m + 1)]
+    prev_edits = list(range(m + 1))
 
     for i in range(1, n + 1):
-        curr_cost = np.empty(m + 1, dtype=np.float64)
-        curr_edits = np.empty(m + 1, dtype=np.int64)
+        curr_cost = [0.0] * (m + 1)
+        curr_edits = [0] * (m + 1)
         curr_cost[0] = i * gap
         curr_edits[0] = i
         a_i = actual[i - 1]
+        c_row = cost_rows[i - 1]
         for j in range(1, m + 1):
-            b_j = predicted[j - 1]
-            sub_c = prev_cost[j - 1] + norm_cost(a_i, b_j)
-            sub_e = prev_edits[j - 1] + (0 if a_i == b_j else 1)
+            sub_c = prev_cost[j - 1] + c_row[j - 1]
+            sub_e = prev_edits[j - 1] + (0 if a_i == predicted[j - 1] else 1)
 
             del_c = prev_cost[j] + gap
             del_e = prev_edits[j] + 1

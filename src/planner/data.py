@@ -1,4 +1,4 @@
-"""Download, parse, validate, and chronologically split Amazon almrrc2021 routes."""
+"""Download, stream-filter, parse, validate, and chronologically split Amazon almrrc2021 routes."""
 
 from __future__ import annotations
 
@@ -85,6 +85,183 @@ def download_dataset(
     return out_paths
 
 
+def _skip_json_value(fh, buf: str, pos: int, chunk_size: int) -> tuple[str, int]:
+    """Advance past one top-level JSON value in stream without allocating Python objects."""
+    while True:
+        while pos < len(buf) and buf[pos] in " \t\r\n":
+            pos += 1
+        if pos < len(buf):
+            break
+        more = fh.read(chunk_size)
+        if not more:
+            return "", 0
+        buf, pos = more, 0
+
+    first = buf[pos]
+    if first in "{[":
+        depth = 0
+        in_str = False
+        esc = False
+        while True:
+            n = len(buf)
+            while pos < n:
+                ch = buf[pos]
+                pos += 1
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch in "{[":
+                        depth += 1
+                    elif ch in "}]":
+                        depth -= 1
+                        if depth == 0:
+                            return buf, pos
+            more = fh.read(chunk_size)
+            if not more:
+                return "", 0
+            buf, pos = more, 0
+
+    if first == '"':
+        pos += 1
+        esc = False
+        while True:
+            n = len(buf)
+            while pos < n:
+                ch = buf[pos]
+                pos += 1
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    return buf, pos
+            more = fh.read(chunk_size)
+            if not more:
+                return "", 0
+            buf, pos = more, 0
+
+    # Primitive literal (number, true, false, null, NaN)
+    while True:
+        n = len(buf)
+        while pos < n and buf[pos] not in ",} \t\r\n":
+            pos += 1
+        if pos < n:
+            return buf, pos
+        more = fh.read(chunk_size)
+        if not more:
+            return "", 0
+        buf, pos = more, 0
+
+
+def _load_filtered_json_entries(
+    path: Path,
+    keep_ids: set[str] | None,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> dict:
+    """Stream a top-level JSON object and decode only keys in keep_ids to bound RAM."""
+    if keep_ids is None:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+
+    if not keep_ids:
+        return {}
+
+    decoder = json.JSONDecoder()
+    result: dict = {}
+
+    with path.open("r", encoding="utf-8") as fh:
+        buf = fh.read(chunk_size)
+        pos = 0
+
+        def ensure(min_chars: int = 1) -> bool:
+            nonlocal buf, pos
+            if len(buf) - pos >= min_chars:
+                return True
+            more = fh.read(chunk_size)
+            if not more:
+                return len(buf) - pos >= min_chars
+            buf = buf[pos:] + more
+            pos = 0
+            return True
+
+        def skip_ws() -> None:
+            nonlocal buf, pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf):
+                    return
+                more = fh.read(chunk_size)
+                if not more:
+                    buf, pos = "", 0
+                    return
+                buf, pos = more, 0
+
+        skip_ws()
+        if not buf or buf[pos] != "{":
+            return {}
+        pos += 1
+
+        while len(result) < len(keep_ids):
+            skip_ws()
+            if not buf or buf[pos] == "}":
+                break
+            if buf[pos] == ",":
+                pos += 1
+                skip_ws()
+                if not buf or buf[pos] == "}":
+                    break
+
+            # Decode top-level key string
+            while True:
+                try:
+                    key, pos = decoder.raw_decode(buf, pos)
+                    break
+                except json.JSONDecodeError:
+                    more = fh.read(chunk_size)
+                    if not more:
+                        raise
+                    buf = buf[pos:] + more
+                    pos = 0
+
+            skip_ws()
+            if not ensure(1) or buf[pos] != ":":
+                break
+            pos += 1
+            skip_ws()
+
+            if key in keep_ids:
+                while True:
+                    try:
+                        val, pos = decoder.raw_decode(buf, pos)
+                        break
+                    except json.JSONDecodeError:
+                        more = fh.read(chunk_size)
+                        if not more:
+                            raise
+                        buf = buf[pos:] + more
+                        pos = 0
+                result[key] = val
+            else:
+                buf, pos = _skip_json_value(fh, buf, pos, chunk_size)
+                if not buf:
+                    break
+
+            if pos > chunk_size:
+                buf = buf[pos:]
+                pos = 0
+
+    return result
+
+
 def _normalize_zone(raw_zone: object) -> tuple[str, str]:
     if not isinstance(raw_zone, str) or not raw_zone.strip():
         return "UNKNOWN", "UNKNOWN"
@@ -124,20 +301,16 @@ def load_routes(
     station: str | None = None,
     full: bool = False,
 ) -> tuple[list[Route], int]:
-    """Load, validate, and optionally filter almrrc2021 routes from JSON files."""
+    """Load, validate, and optionally filter almrrc2021 routes with bounded memory."""
     data_dir = Path(data_dir)
     for fname in DATASET_FILES:
         if not (data_dir / fname).exists():
             raise FileNotFoundError(f"Missing dataset file: {data_dir / fname}")
 
     with (data_dir / "route_data.json").open("r", encoding="utf-8") as fh:
-        raw_routes: dict = json.load(fh)
-    with (data_dir / "package_data.json").open("r", encoding="utf-8") as fh:
-        raw_packages: dict = json.load(fh)
-    with (data_dir / "travel_times.json").open("r", encoding="utf-8") as fh:
-        raw_times: dict = json.load(fh)
-    with (data_dir / "actual_sequences.json").open("r", encoding="utf-8") as fh:
-        raw_seqs: dict = json.load(fh)
+        raw_routes = json.load(fh)
+    if not isinstance(raw_routes, dict):
+        return [], 0
 
     target_station = station
     if target_station is None and not full:
@@ -148,21 +321,50 @@ def load_routes(
         )
         target_station = _select_default_station(counts)
 
+    keep_ids: set[str] | None = None
+    if not full and target_station is not None:
+        keep_ids = {
+            rid
+            for rid, meta in raw_routes.items()
+            if isinstance(meta, dict) and str(meta.get("station_code", "")) == target_station
+        }
+
+    raw_packages = _load_filtered_json_entries(data_dir / "package_data.json", keep_ids)
+    raw_times = _load_filtered_json_entries(data_dir / "travel_times.json", keep_ids)
+    raw_seqs = _load_filtered_json_entries(data_dir / "actual_sequences.json", keep_ids)
+
     routes: list[Route] = []
     skipped = 0
     invalid_windows = 0
 
-    for route_id, meta in raw_routes.items():
+    route_items = (
+        ((rid, raw_routes[rid]) for rid in keep_ids)
+        if keep_ids is not None
+        else list(raw_routes.items())
+    )
+
+    for route_id, meta in route_items:
+        pkg_block = raw_packages.pop(route_id, None)
+        tt_block = raw_times.pop(route_id, None)
+        seq_entry = raw_seqs.pop(route_id, None)
+
+        if not isinstance(meta, dict):
+            skipped += 1
+            continue
         station_code = str(meta.get("station_code", ""))
-        if not full and target_station is not None and station_code != target_station:
+
+        raw_stops = meta.get("stops")
+        seq_block = seq_entry.get("actual") if isinstance(seq_entry, dict) else None
+        if (
+            not isinstance(raw_stops, dict)
+            or len(raw_stops) < 3
+            or not isinstance(seq_block, dict)
+            or not isinstance(tt_block, dict)
+        ):
+            skipped += 1
             continue
 
-        raw_stops = meta.get("stops") or {}
-        seq_block = (raw_seqs.get(route_id) or {}).get("actual")
-        tt_block = raw_times.get(route_id)
-        pkg_block = raw_packages.get(route_id) or {}
-
-        if not isinstance(raw_stops, dict) or len(raw_stops) < 3 or not seq_block or not tt_block:
+        if not all(isinstance(info, dict) for info in raw_stops.values()):
             skipped += 1
             continue
 
@@ -172,7 +374,15 @@ def load_routes(
             continue
         depot_id = depot_candidates[0]
 
-        if set(seq_block.keys()) != set(raw_stops.keys()) or not set(raw_stops.keys()).issubset(tt_block.keys()):
+        stop_keys = set(raw_stops.keys())
+        if set(seq_block.keys()) != stop_keys or not stop_keys.issubset(tt_block.keys()):
+            skipped += 1
+            continue
+
+        if not all(
+            isinstance(tt_block[u], dict) and stop_keys.issubset(tt_block[u].keys())
+            for u in stop_keys
+        ):
             skipped += 1
             continue
 
@@ -184,11 +394,13 @@ def load_routes(
         date_str = str(meta.get("date_YYYY_MM_DD", ""))
         dep_utc = str(meta.get("departure_time_utc", "00:00:00"))
         dep_dt = _parse_ts(f"{date_str} {dep_utc}")
+        pkg_map = pkg_block if isinstance(pkg_block, dict) else {}
 
         stops: dict[str, Stop] = {}
         for sid, sinfo in raw_stops.items():
             zone_id, superzone_id = _normalize_zone(sinfo.get("zone_id"))
-            pkgs = pkg_block.get(sid) or {}
+            raw_pkgs = pkg_map.get(sid)
+            pkgs = raw_pkgs if isinstance(raw_pkgs, dict) else {}
             pkg_count = len(pkgs)
             total_vol = 0.0
             total_svc = 0.0
@@ -196,15 +408,19 @@ def load_routes(
             ends: list[float] = []
 
             for pinfo in pkgs.values():
-                dims = pinfo.get("dimensions") or {}
+                if not isinstance(pinfo, dict):
+                    continue
+                raw_dims = pinfo.get("dimensions")
+                dims = raw_dims if isinstance(raw_dims, dict) else {}
                 total_vol += (
                     _safe_float(dims.get("depth_cm"))
                     * _safe_float(dims.get("height_cm"))
                     * _safe_float(dims.get("width_cm"))
                 )
                 total_svc += max(0.0, _safe_float(pinfo.get("planned_service_time_seconds")))
-                tw = pinfo.get("time_window") or {}
-                if dep_dt is not None:
+                raw_tw = pinfo.get("time_window")
+                tw = raw_tw if isinstance(raw_tw, dict) else {}
+                if dep_dt is not None and tw:
                     ts_s = _parse_ts(tw.get("start_time_utc"))
                     ts_e = _parse_ts(tw.get("end_time_utc"))
                     if ts_s is not None and ts_e is not None:
@@ -215,16 +431,22 @@ def load_routes(
                             ends.append(e_sec)
                         else:
                             invalid_windows += 1
+                    elif ts_s is None and ts_e is not None:
+                        e_sec = (ts_e - dep_dt).total_seconds()
+                        ends.append(e_sec)
 
             win_start: float | None = None
             win_end: float | None = None
-            if starts and ends:
-                tight_s = max(starts)
+            if ends:
                 tight_e = min(ends)
-                if tight_e > tight_s:
-                    win_start, win_end = tight_s, tight_e
+                if starts:
+                    tight_s = max(starts)
+                    if tight_e > tight_s:
+                        win_start, win_end = tight_s, tight_e
+                    else:
+                        invalid_windows += 1
                 else:
-                    invalid_windows += 1
+                    win_end = tight_e
 
             stops[sid] = Stop(
                 stop_id=sid,
@@ -241,7 +463,7 @@ def load_routes(
             )
 
         clean_tt: dict[str, dict[str, float]] = {
-            u: {v: max(0.0, _safe_float(tt_block[u].get(v))) for v in stops}
+            u: {v: max(0.0, _safe_float(tt_block[u][v])) for v in stops}
             for u in stops
         }
 

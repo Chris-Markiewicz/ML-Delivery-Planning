@@ -120,7 +120,7 @@ def render_route_map(
                 weight=style["weight"],
                 opacity=0.85,
                 dash_array=style["dash_array"],
-                tooltip=layer_name,
+                tooltip=html.escape(layer_name),
             ).add_to(group)
 
         eta_by_id = {row["stop_id"]: row for row in etas}
@@ -151,7 +151,7 @@ def render_route_map(
                 fill_color=badge_color if badge != "NO-WINDOW" else style["color"],
                 fill_opacity=0.85,
                 popup=folium.Popup(popup_html, max_width=260),
-                tooltip=f"#{order_idx} {sid} ({badge})",
+                tooltip=f"#{order_idx} {html.escape(sid)} ({badge})",
             ).add_to(group)
         group.add_to(fmap)
 

@@ -53,3 +53,9 @@ def test_edge_churn_rate_and_zero_window_kpis():
     assert kpis_mixed["late_stops"] == 1.0
     assert kpis_mixed["at_risk_stops"] == 2.0
     assert kpis_mixed["total_late_sec"] == 150.0
+
+
+def test_almrrc_score_all_zero_travel_times():
+    seq = ["D", "A", "B", "C"]
+    tt = {u: {v: 0.0 for v in seq} for u in seq}
+    assert almrrc_score(seq, ["D", "C", "B", "A"], tt) == 0.0

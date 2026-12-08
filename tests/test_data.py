@@ -49,3 +49,87 @@ def test_download_dataset_writes_atomically_and_skips_cached(tmp_path: Path):
     assert len(calls) == 4
     download_dataset(tmp_path, force=True, opener=fake_opener)
     assert len(calls) == 8
+
+
+def test_load_routes_rejects_missing_inner_travel_time_and_nan_objects(tmp_path: Path):
+    import json
+
+    route_data = {
+        "R_MISSING_INNER": {
+            "station_code": "ST1",
+            "date_YYYY_MM_DD": "2018-07-01",
+            "departure_time_utc": "08:00:00",
+            "route_score": "High",
+            "stops": {
+                "D": {"lat": 34.0, "lng": -118.2, "type": "Station", "zone_id": None},
+                "A": {"lat": 34.01, "lng": -118.2, "type": "Dropoff", "zone_id": "Z1.1"},
+                "B": {"lat": 34.02, "lng": -118.2, "type": "Dropoff", "zone_id": "Z1.1"},
+            },
+        },
+        "R_NAN_TW": {
+            "station_code": "ST1",
+            "date_YYYY_MM_DD": "2018-07-02",
+            "departure_time_utc": "08:00:00",
+            "route_score": "High",
+            "stops": {
+                "D": {"lat": 34.0, "lng": -118.2, "type": "Station", "zone_id": None},
+                "A": {"lat": 34.01, "lng": -118.2, "type": "Dropoff", "zone_id": "Z1.1"},
+                "B": {"lat": 34.02, "lng": -118.2, "type": "Dropoff", "zone_id": "Z1.1"},
+            },
+        },
+    }
+    package_data = {
+        "R_MISSING_INNER": {"D": {}, "A": {}, "B": {}},
+        "R_NAN_TW": {
+            "D": {},
+            "A": {
+                "P1": {
+                    "time_window": float("nan"),
+                    "dimensions": float("nan"),
+                    "planned_service_time_seconds": 60.0,
+                }
+            },
+            "B": {
+                "P2": {
+                    "time_window": {"start_time_utc": float("nan"), "end_time_utc": "2018-07-02 10:00:00"},
+                    "dimensions": {"depth_cm": 10.0, "height_cm": 10.0, "width_cm": 10.0},
+                    "planned_service_time_seconds": 90.0,
+                }
+            },
+        },
+    }
+    travel_times = {
+        "R_MISSING_INNER": {
+            "D": {"D": 0.0, "A": 60.0},  # missing inner key "B"
+            "A": {"D": 60.0, "A": 0.0, "B": 60.0},
+            "B": {"D": 120.0, "A": 60.0, "B": 0.0},
+        },
+        "R_NAN_TW": {
+            "D": {"D": 0.0, "A": 60.0, "B": 120.0},
+            "A": {"D": 60.0, "A": 0.0, "B": 60.0},
+            "B": {"D": 120.0, "A": 60.0, "B": 0.0},
+        },
+    }
+    actual_sequences = {
+        "R_MISSING_INNER": {"actual": {"D": 0, "A": 1, "B": 2}},
+        "R_NAN_TW": {"actual": {"D": 0, "A": 1, "B": 2}},
+    }
+    (tmp_path / "route_data.json").write_text(json.dumps(route_data), encoding="utf-8")
+    (tmp_path / "package_data.json").write_text(json.dumps(package_data), encoding="utf-8")
+    (tmp_path / "travel_times.json").write_text(json.dumps(travel_times), encoding="utf-8")
+    (tmp_path / "actual_sequences.json").write_text(json.dumps(actual_sequences), encoding="utf-8")
+
+    routes, skipped = load_routes(tmp_path, full=True)
+    assert skipped == 1
+    assert len(routes) == 1
+    assert routes[0].route_id == "R_NAN_TW"
+    # End-only time window on B should be preserved (2 hours = 7200s)
+    assert routes[0].stops["B"].window_start_sec is None
+    assert routes[0].stops["B"].window_end_sec == 7200.0
+
+
+def test_stream_filtered_json_only_parses_requested_station(synthetic_dataset_dir: Path):
+    from planner.data import _load_filtered_json_entries
+
+    subset = _load_filtered_json_entries(synthetic_dataset_dir / "travel_times.json", {"RouteID_00", "RouteID_01"})
+    assert set(subset.keys()) == {"RouteID_00", "RouteID_01"}

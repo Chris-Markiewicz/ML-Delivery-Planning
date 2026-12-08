@@ -49,6 +49,7 @@ def solve_route(
     start_time_sec: float = 0.0,
     time_limit_ms: int = 250,
     soft_window_penalty: int = 100,
+    initial_sequence: list[str] | None = None,
 ) -> SolveResult:
     """Solve single-vehicle open-path routing starting at start_stop_id with soft time windows."""
     t0 = time.perf_counter()
@@ -106,16 +107,26 @@ def solve_route(
         if node_idx == start_idx:
             continue
         win_end = route.stops[sid].window_end_sec
-        if win_end is not None:
+        # Skip already-expired deadlines (win_end <= 0) so they do not preempt achievable windows.
+        if win_end is not None and win_end > 0.0:
             idx = manager.NodeToIndex(node_idx)
-            time_dim.SetCumulVarSoftUpperBound(idx, max(0, int(round(win_end))), soft_window_penalty)
+            time_dim.SetCumulVarSoftUpperBound(idx, int(round(win_end)), soft_window_penalty)
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
     params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
     params.time_limit.FromMilliseconds(max(10, int(time_limit_ms)))
 
-    solution = routing.SolveWithParameters(params)
+    solution = None
+    if initial_sequence is not None and len(initial_sequence) == n and set(initial_sequence) == set(ids) and initial_sequence[0] == start_id:
+        id_to_node = {sid: idx for idx, sid in enumerate(ids)}
+        seed_indices = [manager.NodeToIndex(id_to_node[sid]) for sid in initial_sequence[1:]]
+        init_assignment = routing.ReadAssignmentFromRoutes([seed_indices], True)
+        if init_assignment is not None:
+            solution = routing.SolveFromAssignmentWithParameters(init_assignment, params)
+
+    if solution is None:
+        solution = routing.SolveWithParameters(params)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     if solution is None:

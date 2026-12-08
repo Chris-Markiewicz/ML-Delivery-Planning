@@ -58,8 +58,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
-def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) -> dict:
+def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) -> tuple[dict, dict[str, list[str]]]:
     scores, travels, on_times, runtimes = [], [], [], []
+    seqs: dict[str, list[str]] = {}
     for r in routes:
         ids = list(r.stops.keys())
         if mode == "raw":
@@ -69,6 +70,7 @@ def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) 
         else:
             cost = model.build_cost_matrix(r, ids, zone_only=False)
         res = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=solver_ms)
+        seqs[r.route_id] = res.sequence
         scores.append(almrrc_score(r.actual_sequence, res.sequence, r.travel_times))
         travels.append(route_travel_time(res.sequence, r.travel_times) / 60.0)
         on_times.append(evaluate_eta_kpis(compute_etas(r, res.sequence))["on_time_rate"] * 100.0)
@@ -79,7 +81,7 @@ def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) 
         "zone": "Zone-Markov OR-Tools",
         "ml": "ML-Guided OR-Tools",
     }
-    return {
+    row = {
         "method": label_map[mode],
         "almrrc_score": float(np.mean(scores)),
         "travel_min": float(np.mean(travels)),
@@ -87,27 +89,24 @@ def _eval_method(routes, model: EdgePreferenceModel, mode: str, solver_ms: int) 
         "median_ms": float(np.median(runtimes)),
         "p95_ms": float(np.percentile(runtimes, 95)),
     }
+    return row, seqs
 
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     model = EdgePreferenceModel.load(Path(args.model))
     station, full = _resolve_scope(args, model)
     routes, skipped = load_routes(Path(args.data_dir), station=station, full=full)
+    if not routes:
+        raise RuntimeError(f"No valid routes loaded for evaluate (station={station!r}, full={full})")
     train, val, test = split_routes_chronologically(routes)
+    if not test:
+        print("WARNING: test split empty (< 3 routes in station); falling back to all loaded routes", file=sys.stderr)
     eval_set = test if test else routes
 
-    routing_rows = [
-        _eval_method(eval_set, model, "raw", args.solver_ms),
-        _eval_method(eval_set, model, "zone", args.solver_ms),
-        _eval_method(eval_set, model, "ml", args.solver_ms),
-    ]
-
-    # Cache ML-guided initial plans once for the mid-day disruption suite.
-    ml_plans = {}
-    for r in eval_set:
-        ids = list(r.stops.keys())
-        cost = model.build_cost_matrix(r, ids, zone_only=False)
-        ml_plans[r.route_id] = solve_route(r, cost_matrix=cost, stop_ids=ids, time_limit_ms=args.solver_ms).sequence
+    raw_row, _ = _eval_method(eval_set, model, "raw", args.solver_ms)
+    zone_row, _ = _eval_method(eval_set, model, "zone", args.solver_ms)
+    ml_row, ml_plans = _eval_method(eval_set, model, "ml", args.solver_ms)
+    routing_rows = [raw_row, zone_row, ml_row]
 
     disruption_rows: list[dict] = []
     strategy_labels = {
@@ -174,6 +173,8 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     model = EdgePreferenceModel.load(Path(args.model))
     station, full = _resolve_scope(args, model)
     routes, _ = load_routes(Path(args.data_dir), station=station, full=full)
+    if not routes:
+        raise RuntimeError(f"No valid routes loaded for demo (station={station!r}, full={full})")
     _, _, test = split_routes_chronologically(routes)
     candidates = test if test else routes
     route = _pick_demo_route(candidates, args.route_id)

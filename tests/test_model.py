@@ -60,3 +60,16 @@ def test_model_save_and_load_roundtrip(tmp_path: Path, make_synthetic_route):
     loaded = EdgePreferenceModel.load(out)
     assert loaded.best_alpha == model.best_alpha
     assert loaded.metadata["station"] == "ST1"
+
+
+def test_stratified_tuning_sample_covers_multiple_stations(make_synthetic_route):
+    from planner.model import _stratified_sample
+
+    routes = [
+        *[make_synthetic_route(f"A{i}", f"2018-07-{i + 1:02d}", station="AAA", seed=i) for i in range(10)],
+        *[make_synthetic_route(f"Z{i}", f"2018-07-{i + 1:02d}", station="ZZZ", seed=50 + i) for i in range(10)],
+    ]
+    sampled = _stratified_sample(routes, limit=6)
+    stations = {r.station_code for r in sampled}
+    assert stations == {"AAA", "ZZZ"}
+    assert len(sampled) == 6

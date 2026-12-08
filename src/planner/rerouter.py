@@ -97,6 +97,7 @@ def simulate_disruption(
         return dataclasses.replace(route, stops=new_stops), k, clock_at_k, list(planned_seq)
 
     if scenario == "zone_slowdown":
+        prefix_set = set(planned_seq[: k + 1])
         rem_zones = [route.stops[sid].zone_id for sid in planned_seq[k + 1 :]]
         target_zone = Counter(rem_zones).most_common(1)[0][0]
         new_tt = {
@@ -105,6 +106,7 @@ def simulate_disruption(
                     val * 1.6
                     if (
                         u != v
+                        and not (u in prefix_set and v in prefix_set)
                         and (route.stops[u].zone_id == target_zone or route.stops[v].zone_id == target_zone)
                     )
                     else val
@@ -181,6 +183,10 @@ def reroute_suffix(
                 if i != j and (u, v) not in orig_edges:
                     cost_matrix[i][j] += churn_penalty
 
+    orig_suffix = planned_seq[split_idx_k:]
+    added = [sid for sid in remaining if sid not in set(orig_suffix)]
+    seed_seq = [*orig_suffix, *added]
+
     res = solve_route(
         disrupted_route,
         cost_matrix=cost_matrix,
@@ -188,6 +194,7 @@ def reroute_suffix(
         start_stop_id=anchor_id,
         start_time_sec=clock_at_k,
         time_limit_ms=time_limit_ms,
+        initial_sequence=seed_seq,
     )
     full_seq = [*prefix[:-1], *res.sequence]
     return full_seq, res.runtime_ms
